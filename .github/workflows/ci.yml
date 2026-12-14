@@ -31,7 +31,7 @@ jobs:
           pip install -r agent-api/requirements.txt
 
       - name: Lint (ruff)
-        run: ruff check rag-api agent-api open-webui-tools tests
+        run: ruff check rag-api agent-api open-webui-tools tests eval
 
       # agent-api/app.py và rag-api/app.py trùng tên module "app" → chạy mypy riêng từng
       # thư mục service (cấu hình [tool.mypy] trong pyproject.toml). Chạy đủ cả 3 thư mục

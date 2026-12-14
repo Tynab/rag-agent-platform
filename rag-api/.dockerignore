@@ -1,0 +1,22 @@
+# L8: build context tối thiểu — không đưa cache, test, git, secret hay dữ liệu vào image.
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+tests/
+**/tests/
+.git/
+.gitignore
+.env
+.env.*
+*.env
+data/
+**/data/
+Dockerfile
+.dockerignore

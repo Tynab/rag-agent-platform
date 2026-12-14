@@ -7,7 +7,7 @@ description: >
     Hỗ trợ lọc kết quả theo project và module để tăng độ chính xác retrieval.
 required_open_webui_version: 0.3.0
 requirements: requests
-version: 1.2.0
+version: 1.3.0
 
 Mô tả chi tiết
 --------------
@@ -26,6 +26,10 @@ Valves (biến cấu hình)
                      Open WebUI chạy ở container/compose khác → nối container đó
                      vào network của stack rồi vẫn dùng http://rag-api:8090:
                          docker network connect rag-agent-platform_yan <container>
+
+    rag_api_token    Bearer token của rag-api (= RAG_API_TOKEN trong .env.secrets của
+                     stack). Để trống khi rag-api tắt xác thực. Khi rag-api bật
+                     RAG_API_TOKEN mà Valve trống/sai → rag-api trả HTTP 401.
 
     timeout          Timeout (giây) chờ POST /ask trả lời.
                      Mặc định: 1260 giây = OLLAMA_REQUEST_TIMEOUT của rag-api
@@ -89,6 +93,13 @@ class Tools:
                 "<container>` rồi giữ http://rag-api:8090."
             ),
         )
+        rag_api_token: str = Field(
+            default="",
+            description=(
+                "Bearer token của rag-api (giá trị RAG_API_TOKEN). Để trống nếu rag-api không "
+                "bật xác thực. Sai/thiếu khi rag-api bật xác thực → HTTP 401."
+            ),
+        )
         timeout: int = Field(
             default=1260,
             description=(
@@ -140,10 +151,16 @@ class Tools:
         if self.valves.top_k is not None:
             payload["top_k"] = self.valves.top_k
 
+        headers: dict[str, str] = {}
+        token = (self.valves.rag_api_token or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
         try:
             resp = requests.post(
                 f"{self.valves.rag_api_url}/ask",
                 json=payload,
+                headers=headers,
                 timeout=self.valves.timeout,
             )
             resp.raise_for_status()
@@ -168,6 +185,11 @@ class Tools:
             )
         except requests.exceptions.HTTPError as exc:
             code, body = _http_error_parts(exc)
+            if code == 401:
+                return (
+                    "❌ rag-api từ chối xác thực (HTTP 401). Đặt Valve `rag_api_token` bằng giá trị "
+                    "RAG_API_TOKEN của stack (xem .env.secrets)."
+                )
             return f"❌ rag-api trả lỗi HTTP {code}: {body}"
         except Exception as exc:
             return f"❌ Lỗi không xác định: {exc}"

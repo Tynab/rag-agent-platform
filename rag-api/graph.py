@@ -16,7 +16,7 @@ Cấu trúc node và relationship trong Neo4j:
         └─[:HAS_DOCUMENT]─►
     (:Document {id, source_file, project, module})
         └─[:HAS_CHUNK]─►
-    (:Chunk {id, text, chunk_index, source_file, module, project})
+    (:Chunk {id, text, chunk_index, source_file, relative_path, section, module, project})
         ├─[:NEXT_CHUNK]─► (:Chunk)          — chuỗi chunk liên tiếp trong file
         ├─[:MENTIONS]─► (:Entity)           — thực thể được đề cập (khi extraction bật)
         └─[:CO_OCCURS_WITH]─► (:Entity)     — thực thể xuất hiện cùng nhau
@@ -41,7 +41,11 @@ Khi GRAPH_ENTITY_EXTRACTION=true, sau khi lưu chunk vào Neo4j, module gọi
 LLM chat model để trích xuất danh sách thực thể từ nội dung chunk:
     - Tên thực thể (entity name)
     - Loại thực thể (PERSON, ORG, PRODUCT, CONCEPT, LOCATION, OTHER)
-Thực thể được lưu thành node (:Entity) với quan hệ MENTIONS từ Chunk.
+Thực thể được lưu thành node (:Entity {key, name, project, type}) — key là tên chuẩn
+hóa (gộp khoảng trắng, casefold) dùng để MERGE/so khớp, name là tên hiển thị — với quan
+hệ MENTIONS từ Chunk. Index (community edition, không dùng NODE KEY): Entity(key, project),
+Entity(name, project), Chunk(project), Document(project). Ingest trích xuất theo cửa sổ
+chunk ~6000 ký tự phủ toàn tài liệu và gán thực thể vào chunk theo ranh giới từ.
 Các thực thể xuất hiện trong cùng chunk sẽ có quan hệ CO_OCCURS_WITH.
 
 Chú ý hiệu suất
@@ -57,6 +61,7 @@ Chú ý hiệu suất
 
 import logging
 import os
+from typing import Any
 
 from neo4j import Driver, GraphDatabase
 
@@ -118,17 +123,36 @@ def ping() -> bool:
         return False
 
 
+# ── Chuẩn hóa tên thực thể (M4) ──────────────────────────────────────────────────
+def normalize_entity_name(name: Any) -> str:
+    """Tên hiển thị: bỏ khoảng trắng đầu/cuối, gộp khoảng trắng liên tiếp."""
+    return " ".join(str(name or "").split())
+
+
+def entity_key(name: Any) -> str:
+    """Khóa so khớp/MERGE: tên chuẩn hóa + casefold → "JWT Token" ≡ "jwt  token"."""
+    return normalize_entity_name(name).casefold()
+
+
 # ── Schema ────────────────────────────────────────────────────────────────────
+# Community edition không có NODE KEY / composite uniqueness → dùng range index (composite)
+# cho tra cứu Entity theo (key, project) / (name, project); MERGE trên `key` + `project`.
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    "CREATE CONSTRAINT project_name  IF NOT EXISTS FOR (p:Project)  REQUIRE p.name IS UNIQUE",
+    "CREATE CONSTRAINT document_id   IF NOT EXISTS FOR (d:Document) REQUIRE d.id   IS UNIQUE",
+    "CREATE CONSTRAINT chunk_id      IF NOT EXISTS FOR (c:Chunk)    REQUIRE c.id   IS UNIQUE",
+    "CREATE INDEX entity_key_project  IF NOT EXISTS FOR (e:Entity) ON (e.key, e.project)",
+    "CREATE INDEX entity_name_project IF NOT EXISTS FOR (e:Entity) ON (e.name, e.project)",
+    "CREATE INDEX chunk_project       IF NOT EXISTS FOR (c:Chunk)  ON (c.project)",
+    "CREATE INDEX document_project    IF NOT EXISTS FOR (d:Document) ON (d.project)",
+)
+
+
 def setup_schema() -> None:
-    """Tạo uniqueness constraints (idempotent — an toàn khi gọi mỗi lần ingest)."""
+    """Tạo constraints + index (idempotent — an toàn khi gọi mỗi lần ingest)."""
     driver = get_driver()
-    constraints = [
-        "CREATE CONSTRAINT project_name  IF NOT EXISTS FOR (p:Project)  REQUIRE p.name IS UNIQUE",
-        "CREATE CONSTRAINT document_id   IF NOT EXISTS FOR (d:Document) REQUIRE d.id   IS UNIQUE",
-        "CREATE CONSTRAINT chunk_id      IF NOT EXISTS FOR (c:Chunk)    REQUIRE c.id   IS UNIQUE",
-    ]
     with driver.session(database=NEO4J_DATABASE) as session:
-        for stmt in constraints:
+        for stmt in SCHEMA_STATEMENTS:
             session.run(stmt)
     logger.info("Neo4j schema ready")
 
@@ -151,10 +175,11 @@ def save_project_graph(
     if not chunk_point_pairs:
         return 0
 
-    # Nhóm chunk theo source_file → Document
+    # Nhóm chunk theo tài liệu (relative_path — hai file cùng tên ở hai thư mục module
+    # khác nhau không bị gộp chung một Document như khi khóa theo source_file).
     doc_chunks: dict[str, list[tuple]] = {}
     for chunk, point_id in chunk_point_pairs:
-        key = chunk.metadata.get("source_file", "unknown")
+        key = chunk.metadata.get("relative_path") or chunk.metadata.get("source_file", "unknown")
         doc_chunks.setdefault(key, []).append((chunk, point_id))
 
     saved = 0
@@ -163,9 +188,10 @@ def save_project_graph(
         # Đảm bảo tồn tại Project node
         session.run("MERGE (:Project {name: $p})", p=project)
 
-        for source_file, pairs in doc_chunks.items():
+        for doc_key, pairs in doc_chunks.items():
             first_chunk = pairs[0][0]
-            doc_id = f"{project}::{source_file}"
+            source_file = first_chunk.metadata.get("source_file", "unknown")
+            doc_id = f"{project}::{doc_key}"
 
             # Gộp Document + liên kết với Project
             session.run(
@@ -195,11 +221,14 @@ def save_project_graph(
                 session.run(
                     """
                     MERGE (c:Chunk {id: $id})
-                    SET c.text        = $text,
-                        c.chunk_index = $idx,
-                        c.project     = $project,
-                        c.source_file = $sf,
-                        c.qdrant_id   = $id
+                    SET c.text          = $text,
+                        c.chunk_index   = $idx,
+                        c.project       = $project,
+                        c.module        = $module,
+                        c.source_file   = $sf,
+                        c.relative_path = $rp,
+                        c.section       = $section,
+                        c.qdrant_id     = $id
                     WITH c
                     MATCH (d:Document {id: $doc_id})
                     MERGE (d)-[:HAS_CHUNK]->(c)
@@ -208,7 +237,10 @@ def save_project_graph(
                     text=chunk.page_content,
                     idx=chunk.metadata.get("chunk_index", 0),
                     project=project,
+                    module=chunk.metadata.get("module"),
                     sf=source_file,
+                    rp=chunk.metadata.get("relative_path"),
+                    section=chunk.metadata.get("section"),
                     doc_id=doc_id,
                 )
 
@@ -234,24 +266,31 @@ def save_entities(chunk_id: str, entities: list[dict], project: str) -> None:
     Lưu các thực thể đã trích xuất cho một chunk.
     Tạo quan hệ MENTIONS từ Chunk → Entity,
     và CO_OCCURS_WITH giữa các thực thể cùng xuất hiện trong chunk.
+
+    M4: thực thể MERGE theo (key, project) với key = tên chuẩn hóa casefold → "JWT",
+    "jwt " và "Jwt" là MỘT node; `name` giữ tên hiển thị (lần ghi gần nhất).
     """
     if not entities:
         return
 
+    seen: set[str] = set()
     driver = get_driver()
     with driver.session(database=NEO4J_DATABASE) as session:
         for ent in entities:
-            name = (ent.get("name") or "").strip()
-            if not name:
+            name = normalize_entity_name(ent.get("name"))
+            key = name.casefold()
+            if not key or key in seen:
                 continue
+            seen.add(key)
             session.run(
                 """
-                MERGE (e:Entity {name: $name, project: $project})
-                SET e.type = $type
+                MERGE (e:Entity {key: $key, project: $project})
+                SET e.name = $name, e.type = $type
                 WITH e
                 MATCH (c:Chunk {id: $cid})
                 MERGE (c)-[:MENTIONS]->(e)
                 """,
+                key=key,
                 name=name,
                 project=project,
                 type=ent.get("type", "Other"),
@@ -259,12 +298,13 @@ def save_entities(chunk_id: str, entities: list[dict], project: str) -> None:
             )
 
         # Co-occurrence giữa tất cả thực thể cùng xuất hiện trong chunk này
-        if len(entities) > 1:
+        if len(seen) > 1:
             session.run(
                 """
                 MATCH (c:Chunk {id: $cid})-[:MENTIONS]->(e1:Entity)
                 MATCH (c)-[:MENTIONS]->(e2:Entity)
-                WHERE e1.name < e2.name
+                WHERE e1.project = e2.project
+                  AND coalesce(e1.key, toLower(e1.name)) < coalesce(e2.key, toLower(e2.name))
                 MERGE (e1)-[:CO_OCCURS_WITH]->(e2)
                 """,
                 cid=chunk_id,
@@ -367,13 +407,26 @@ def delete_stale_chunks(project: str, keep_ids: list[str]) -> int:
 
 
 # ── Thao tác đọc / làm giàu kết quả ─────────────────────────────────────────────
-def get_graph_enrichment(qdrant_ids: list[str], limit: int = 5) -> list[dict]:
+def get_graph_enrichment(
+    qdrant_ids: list[str],
+    limit: int = 5,
+    projects: list[str] | None = None,
+    module: str | None = None,
+) -> list[dict]:
     """
     Từ các Qdrant point ID đã lấy bởi vector search, tìm thêm các Chunk liên quan
     thông qua co-occurrence thực thể trong đồ thị.
 
-    Trả về danh sách dict: {chunk_id, text, project, source_file, matched_entities}.
-    Trả về [] khi có lỗi (không gây dừng /ask).
+    M4: chunk mở rộng (c2) bị giới hạn trong *projects* (các project đang được truy vấn
+    — request có project thì chỉ project đó) và *module* (khi request có module); thực thể
+    được so khớp theo khóa chuẩn hóa VÀ cùng project với thực thể gốc → không còn kéo
+    chunk của project khác chỉ vì trùng tên thực thể. *projects* None = không lọc (tương
+    thích ngược cho caller cũ). e2 được tìm theo (key, project) để dùng index
+    entity_key_project; node Entity cũ (chưa có `key`, tạo trước bản này) chỉ còn làm
+    "hạt giống" — chạy /reset-ingest một lần để dựng lại graph với khóa chuẩn hóa.
+
+    Trả về danh sách dict: {chunk_id, text, project, module, source_file, relative_path,
+    section, matched_entities}. Trả về [] khi có lỗi (không gây dừng /ask).
     """
     if not qdrant_ids:
         return []
@@ -385,21 +438,29 @@ def get_graph_enrichment(qdrant_ids: list[str], limit: int = 5) -> list[dict]:
                 """
                 MATCH (c:Chunk)-[:MENTIONS]->(e:Entity)
                 WHERE c.id IN $ids
-                WITH collect(DISTINCT e.name) AS entity_names
-                MATCH (c2:Chunk)-[:MENTIONS]->(e2:Entity)
-                WHERE e2.name IN entity_names
-                  AND NOT c2.id IN $ids
+                WITH collect(DISTINCT [coalesce(e.key, toLower(e.name)), e.project]) AS seeds
+                UNWIND seeds AS seed
+                MATCH (e2:Entity {key: seed[0], project: seed[1]})
+                MATCH (c2:Chunk)-[:MENTIONS]->(e2)
+                WHERE NOT c2.id IN $ids
+                  AND ($projects IS NULL OR c2.project IN $projects)
+                  AND ($module IS NULL OR c2.module = $module)
                 WITH c2, collect(DISTINCT e2.name) AS matched
-                RETURN c2.id          AS chunk_id,
-                       c2.text        AS text,
-                       c2.project     AS project,
-                       c2.source_file AS source_file,
-                       matched        AS matched_entities
+                RETURN c2.id            AS chunk_id,
+                       c2.text          AS text,
+                       c2.project       AS project,
+                       c2.module        AS module,
+                       c2.source_file   AS source_file,
+                       c2.relative_path AS relative_path,
+                       c2.section       AS section,
+                       matched          AS matched_entities
                 ORDER BY size(matched) DESC
                 LIMIT $lim
                 """,
                 ids=qdrant_ids,
                 lim=limit,
+                projects=list(projects) if projects is not None else None,
+                module=module,
             )
             return [dict(r) for r in result]
     except Exception as exc:
@@ -414,7 +475,7 @@ def get_entities_for_project(project: str) -> list[dict]:
         with driver.session(database=NEO4J_DATABASE) as session:
             result = session.run(
                 """
-                MATCH (c:Chunk {project: $p})-[:MENTIONS]->(e:Entity)
+                MATCH (c:Chunk {project: $p})-[:MENTIONS]->(e:Entity {project: $p})
                 RETURN e.name AS name, e.type AS type, count(c) AS mentions
                 ORDER BY mentions DESC
                 """,

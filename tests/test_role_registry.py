@@ -84,7 +84,7 @@ def test_regen_role_regex_covers_exactly_eligible_roles():
 
 # ── Gợi ý ngày / kiểu DB trong context ─────────────────────────────────────────
 
-DATE_HEADER = "## Ngày hiện tại"
+DATE_HEADER = "## Current Date"
 DB_HEADERS: dict[tuple[str, str], str] = {
     ("dba", "nosql"): "## DB Schema: NoSQL Only",
     ("dba", "sql"):   "## DB Schema: SQL Relational",
@@ -129,7 +129,7 @@ def test_review_context_snippet_snapshot(monkeypatch, role):
         return [{"filename": "src/main.ts", "description": "entry", "language": "typescript"}]
 
     def fake_gen(filename, description, language, agent, url, tech_stack, extra, ctx_snippet="", *a, **k):
-        snippets.append(ctx_snippet)
+        snippets.append(k.get("file_context", ""))
         return "// ok"
 
     monkeypatch.setattr(workflow, "_plan_code_files", fake_plan)
@@ -142,7 +142,10 @@ def test_review_context_snippet_snapshot(monkeypatch, role):
         role, workflow.AGENTS[role], "http://x", ctx, USER_INPUT, STACKS["sql"], "", tl_output="",
     )
     assert len(snippets) == 1
-    assert bool(snippets[0]) == (role in {"tech_lead", "devsecops"})
+    # P3: mọi coding role có khối context riêng của file; chỉ review role nhận thêm bức
+    # tranh tổng (đề bài + tech stack + đuôi context) ở phần "upstream".
+    assert snippets[0].startswith("## File context")
+    assert ("### Relevant upstream outputs" in snippets[0]) == (role in {"tech_lead", "devsecops"})
 
 
 # ── Dispatch codegen / report ──────────────────────────────────────────────────
@@ -151,7 +154,7 @@ def test_review_context_snippet_snapshot(monkeypatch, role):
 def _install_dispatch_fakes(monkeypatch) -> list[tuple[str, str, str]]:
     calls: list[tuple[str, str, str]] = []
 
-    def fake_multi(role, agent, url, context, user_input, tech_stack, extra_instruction="", tl_output=None):
+    def fake_multi(role, agent, url, context, user_input, tech_stack, extra_instruction="", tl_output=None, **kw):
         calls.append(("codegen", role, extra_instruction))
         return f"CODEGEN {role}"
 

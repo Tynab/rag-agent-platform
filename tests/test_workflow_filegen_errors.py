@@ -16,6 +16,7 @@ import pytest
 workflow = pytest.importorskip("workflow")
 artifacts = pytest.importorskip("artifacts")
 llm = pytest.importorskip("llm")
+resilience = pytest.importorskip("resilience")
 
 HEADER = "\n## ⚠️ File generation errors\n"
 TECH = ["nestjs", "mongodb"]
@@ -68,6 +69,8 @@ def _gen_one(monkeypatch, reply, model="llama3.1:8b"):
 
 
 def test_generate_one_file_raises_on_llm_error(monkeypatch):
+    # TimeoutError là lỗi hạ tầng → được thử lại (P4); không ngủ backoff trong test.
+    monkeypatch.setattr(resilience, "LLM_RETRY_BASE_SECONDS", 0)
     with pytest.raises(workflow.FileGenerationError) as ei:
         _gen_one(monkeypatch, TimeoutError("timed out\nwhile reading"))
     err = ei.value
@@ -119,7 +122,7 @@ def _setup(monkeypatch, plans, failing, retry_ok=()):
         gen_calls.append(filename)
         if filename in failing and not (attempt >= 1 and filename in retry_ok):
             raise workflow.FileGenerationError(filename, "ReadTimeout: timed out")
-        return f"// content of {filename}"
+        return f"// content of {filename}: {description}"
 
     monkeypatch.setattr(workflow, "_plan_code_files", fake_plan)
     monkeypatch.setattr(workflow, "_generate_one_file", fake_gen)
@@ -152,11 +155,12 @@ def test_partial_failure_skips_file_section_and_lists_error(monkeypatch):
     (line,) = _error_lines(out)
     assert line == "- `src/auth/login.controller.ts` — ReadTimeout: timed out"
 
-    # File lỗi không cover task → follow-up được gọi với task login; checklist ⏳.
+    # File lỗi không cover task → follow-up được gọi với task login; checklist ❌ (M14:
+    # không file nào sinh THÀNH CÔNG cover task → Missing, không còn "⏳ Partial").
     assert plan_calls[1] == ["Implement POST /api/auth/login"]
     checklist = out[out.index("Task Completion Checklist"):]
     assert "| BE-01 | Bootstrap NestJS service | P0 | ✅ Done | `src/main.ts` |" in checklist
-    assert "| BE-02 | Implement POST /api/auth/login | P1 | ⏳ Partial | — |" in checklist
+    assert "| BE-02 | Implement POST /api/auth/login | P1 | ❌ Missing | — |" in checklist
     # Section lỗi nằm trước checklist.
     assert out.index(HEADER) < out.index("Task Completion Checklist")
 

@@ -6,6 +6,7 @@ bản giả nên không cần dịch vụ ngoài.
 """
 
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -21,6 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_rag_app():
+    # TestClient gửi Host "testserver" → phải nằm trong ALLOWED_HOSTS (TrustedHostMiddleware)
+    # TRƯỚC khi app.py được nạp (đọc env lúc import). Module được cache trong sys.modules nên
+    # mọi file test nạp rag-api/app.py đều đặt cùng giá trị.
+    os.environ.setdefault("ALLOWED_HOSTS", "localhost,127.0.0.1,rag-api,testserver")
     name = "rag_api_app"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, ROOT / "rag-api" / "app.py")
@@ -70,7 +75,8 @@ def rag(monkeypatch):
     ingest_calls = []
     monkeypatch.setattr(rag_app, "GRAPH_ENABLED", False)
     monkeypatch.setattr(rag_app, "get_qdrant_client", lambda: qdrant)
-    monkeypatch.setattr(rag_app, "embed_texts", lambda texts: [[0.1, 0.2, 0.3] for _ in texts])
+    monkeypatch.setattr(rag_app, "RAG_API_TOKEN", "")  # auth tắt trừ khi test tự bật
+    monkeypatch.setattr(rag_app, "embed_texts", lambda texts, is_query=False: [[0.1, 0.2, 0.3] for _ in texts])
     monkeypatch.setattr(rag_app, "get_chat_model", lambda: llm)
     monkeypatch.setattr(rag_app, "ingest", lambda **kw: ingest_calls.append(kw) or {"status": "ok"})
     return types.SimpleNamespace(client=TestClient(rag_app.app), llm=llm, qdrant=qdrant, ingest_calls=ingest_calls)
@@ -135,9 +141,9 @@ def test_agent_query_rag_uses_retrieve(rag, monkeypatch):
     workflow = pytest.importorskip("workflow")
     seen = []
 
-    def fake_post(url, json=None, timeout=None):
+    def fake_post(url, json=None, timeout=None, **kw):
         seen.append(url)
-        return rag.client.post(url.replace("http://rag-api:8090", ""), json=json)
+        return rag.client.post(url.replace("http://rag-api:8090", ""), json=json, headers=kw.get("headers"))
 
     monkeypatch.setattr(workflow.requests, "post", fake_post)
     ctx = workflow._query_rag("http://rag-api:8090", "BA: CRM", "crm", 3)

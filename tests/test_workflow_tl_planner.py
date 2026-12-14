@@ -237,7 +237,7 @@ def test_compact_context_long_user_input_keeps_tech_stack():
     ctx = _context(role="ba", user_input="U" * 5_000)
     out = workflow._compact_context(ctx, 1_500)
     assert len(out) <= 1_500
-    assert out.startswith("## Mục tiêu kinh doanh")
+    assert out.startswith("## Business Goal / Input Requirements")
     assert "- nestjs" in out and "- mongodb" in out
 
 

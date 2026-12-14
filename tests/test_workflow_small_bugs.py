@@ -39,7 +39,7 @@ class FakeChat:
         class _Chat:
             def invoke(self, messages):
                 prompt = messages[-1].content
-                if "Return ONLY a JSON array" in prompt:
+                if "Return ONLY a JSON" in prompt:
                     fake.plan_prompts.append(prompt)
                     return SimpleNamespace(content=fake.plan_reply)
                 fake.file_prompts.append(prompt)
@@ -223,7 +223,7 @@ def test_fallback_single_call_lists_all_tl_tasks(monkeypatch):
     for task in _MANY_TASKS:
         assert f"- {task}" in fb
     assert USER_INPUT in fb and "- nestjs" in fb
-    header = "\n\n## TL Task Board — bắt buộc cover\n"
+    header = workflow.TL_FALLBACK_HDR
     assert len(fb) <= 1_000 + len(header) + workflow._TL_TASKS_PROMPT_CHARS
     # Checklist cũng có đủ 40 task — nhất quán với danh sách gửi model.
     assert sum(1 for ln in out.splitlines() if ln.startswith("| BE-")) == 40
@@ -240,10 +240,11 @@ def test_planner_context_keeps_head_and_tail(monkeypatch):
     )
     summary = fake.plan_prompts[0].split("Context summary:\n", 1)[1]
     # "## ..." chỉ có trong context đã rút gọn (Task:/Tech stack: của template không có).
-    assert summary.startswith("## Mục tiêu kinh doanh")
-    assert "## Công nghệ bắt buộc" in summary and "- mongodb" in summary
+    assert summary.startswith("## Business Goal / Input Requirements")
+    assert "## Required Tech Stack" in summary and "- mongodb" in summary
     assert summary.endswith("rag chunk \n")             # đuôi context vẫn giữ
-    assert len(summary) - 1 <= workflow._PLAN_CTX_CHARS
+    # Ngân sách theo TOKEN (PLANNER_CONTEXT_TOKENS) — bộ ước lượng dùng chung.
+    assert workflow.estimate_tokens(summary[:-1]) <= workflow.PLANNER_CONTEXT_TOKENS
 
 
 def test_plan_code_files_does_not_cut_compacted_tail(monkeypatch):
@@ -262,11 +263,13 @@ def test_review_role_file_context_keeps_head_and_tail(monkeypatch):
     workflow._generate_artifacts_multi_turn(
         "tech_lead", workflow.AGENTS["tech_lead"], "http://x", ctx, USER_INPUT, TECH, "",
     )
-    snippet = fake.file_prompts[0].split("Review context (previous agents):\n", 1)[1]
-    assert snippet.startswith("## Mục tiêu kinh doanh")
-    assert "## Công nghệ bắt buộc" in snippet and "- nestjs" in snippet
-    assert snippet.endswith("rag chunk ")
-    assert len(snippet) <= workflow._REVIEW_CTX_CHARS
+    # P3: review role nhận bức tranh tổng trong phần "upstream" của khối context file.
+    snippet = fake.file_prompts[0].split("### Relevant upstream outputs\n", 1)[1]
+    snippet = snippet.split("\n\nStrict rules:", 1)[0]
+    assert snippet.startswith("## Business Goal / Input Requirements")
+    assert "## Required Tech Stack" in snippet and "- nestjs" in snippet
+    assert snippet.rstrip().endswith("rag chunk")
+    assert workflow.estimate_tokens(snippet) <= workflow.FILEGEN_CONTEXT_TOKENS
 
 
 # ── (d) gợi ý DB cho DA khi stack 'both' ───────────────────────────────────────

@@ -48,15 +48,21 @@ SECRETS_EXAMPLE_FILE = ROOT / ".env.secrets.example"
 INIT_SECRETS_SCRIPT = ROOT / "scripts" / "init-secrets.sh"
 ROTATE_NEO4J_SCRIPT = ROOT / "scripts" / "rotate-neo4j-password.sh"
 
-# Secret trong .env.secrets → service DUY NHẤT được thấy giá trị. Service đọc bằng code
-# (rag-api) được đối chiếu thêm với bộ quét env; neo4j/watchtower là image bên thứ ba.
-SECRET_CONSUMERS: dict[str, str] = {
-    "NEO4J_PASSWORD": "rag-api",
-    "NEO4J_AUTH": "neo4j",
-    "WATCHTOWER_HTTP_API_TOKEN": "watchtower",
+# Secret trong .env.secrets → các service DUY NHẤT được thấy giá trị. Service đọc bằng code
+# (rag-api, agent-api) được đối chiếu thêm với bộ quét env; neo4j/watchtower là image bên thứ ba.
+# RAG_API_TOKEN có hai consumer: rag-api kiểm tra token, agent-api gửi token khi gọi /retrieve.
+SECRET_CONSUMERS: dict[str, tuple[str, ...]] = {
+    "NEO4J_PASSWORD": ("rag-api",),
+    "NEO4J_AUTH": ("neo4j",),
+    "WATCHTOWER_HTTP_API_TOKEN": ("watchtower",),
+    "RAG_API_TOKEN": ("rag-api", "agent-api"),
+    "AGENT_API_TOKEN": ("agent-api",),
 }
+ALL_SECRET_CONSUMERS: set[str] = {c for consumers in SECRET_CONSUMERS.values() for c in consumers}
 # Tên key trông như secret → không được có giá trị trong .env (kể cả dòng comment).
-_SECRET_KEY_RE = re.compile(r"TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|PRIVATE_KEY", re.IGNORECASE)
+# Khớp nguyên từ (tách bằng `_`): RAG_API_TOKEN là secret, FILEGEN_CONTEXT_TOKENS (ngân sách
+# token của LLM) thì không.
+_SECRET_KEY_RE = re.compile(r"(?<![A-Z])(?:TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|PRIVATE_KEY)(?![A-Z])", re.IGNORECASE)
 
 # Thư mục source → tên service trong docker-compose.yml.
 SERVICE_DIRS: dict[str, str] = {
@@ -636,16 +642,17 @@ def test_each_secret_reaches_only_its_consumer(compose):
     """
     services = compose["services"]
     users = {name for name, svc in services.items() if SECRETS_FILE_NAME in _env_files(svc)}
-    assert users == set(SECRET_CONSUMERS.values()), (
-        f"Service nạp env_file .env.secrets phải đúng là {sorted(set(SECRET_CONSUMERS.values()))}, "
+    assert users == ALL_SECRET_CONSUMERS, (
+        f"Service nạp env_file .env.secrets phải đúng là {sorted(ALL_SECRET_CONSUMERS)}, "
         f"hiện là {sorted(users)}"
     )
-    for key, consumer in SECRET_CONSUMERS.items():
-        assert key in _wired_keys(services[consumer]), (
-            f"{consumer} phải nhận {key} từ .env.secrets (khai báo env_file và không ghi đè trong environment:)"
-        )
+    for key, consumers in SECRET_CONSUMERS.items():
+        for consumer in consumers:
+            assert key in _wired_keys(services[consumer]), (
+                f"{consumer} phải nhận {key} từ .env.secrets (khai báo env_file và không ghi đè trong environment:)"
+            )
     for name in sorted(users):
-        own = {k for k, c in SECRET_CONSUMERS.items() if c == name}
+        own = {k for k, c in SECRET_CONSUMERS.items() if name in c}
         leaked = sorted(_secret_keys() - own - _blanked_secrets(services[name]))
         assert not leaked, f'{name} nạp .env.secrets nhưng không ghi đè rỗng secret của service khác: {leaked} (thêm `KEY: ""`)'
     assert "NEO4J_PASSWORD" in _blanked_secrets(services["neo4j"]), 'neo4j phải đặt NEO4J_PASSWORD: "" (neo4j.conf)'
@@ -654,9 +661,12 @@ def test_each_secret_reaches_only_its_consumer(compose):
 def test_secrets_read_by_code_belong_to_that_service():
     """Secret của service có code trong repo phải thật sự được code đó đọc (danh sách không mục)."""
     dirs = {service: directory for directory, service in SERVICE_DIRS.items()}
-    for key, consumer in SECRET_CONSUMERS.items():
-        if consumer in dirs:
-            assert key in env_reads_in_dir(ROOT / dirs[consumer]), f"{consumer} không còn đọc {key} — bỏ khỏi .env.secrets"
+    for key, consumers in SECRET_CONSUMERS.items():
+        for consumer in consumers:
+            if consumer in dirs:
+                assert key in env_reads_in_dir(ROOT / dirs[consumer]), (
+                    f"{consumer} không còn đọc {key} — bỏ khỏi .env.secrets / SECRET_CONSUMERS"
+                )
 
 
 @pytest.mark.parametrize("compose_file", [COMPOSE_FILE, COMPOSE_CPU_FILE], ids=lambda p: p.name)
@@ -725,6 +735,9 @@ def test_init_secrets_creates_every_key_with_strong_values_and_mode_600(tmp_path
     assert re.fullmatch(r"[0-9a-f]{64}", values["WATCHTOWER_HTTP_API_TOKEN"])
     assert values["NEO4J_PASSWORD"] != values["WATCHTOWER_HTTP_API_TOKEN"]
     assert values["NEO4J_AUTH"] == "neo4j/" + values["NEO4J_PASSWORD"]
+    assert re.fullmatch(r"[0-9a-f]{64}", values["RAG_API_TOKEN"])
+    assert re.fullmatch(r"[0-9a-f]{64}", values["AGENT_API_TOKEN"])
+    assert len({values[k] for k in ("NEO4J_PASSWORD", "WATCHTOWER_HTTP_API_TOKEN", "RAG_API_TOKEN", "AGENT_API_TOKEN")}) == 4
 
     output = res.stdout + res.stderr
     assert not sorted(k for k, v in values.items() if v in output), "script không được in giá trị secret"
@@ -748,6 +761,8 @@ def test_init_secrets_never_overwrites_an_existing_file(tmp_path):
         "NEO4J_PASSWORD=user-edited-value\n"
         "NEO4J_AUTH=neo4j/user-edited-value\n"
         "WATCHTOWER_HTTP_API_TOKEN=user-edited-token\n"
+        "RAG_API_TOKEN=user-edited-rag-token-0123456789abcdef\n"
+        "AGENT_API_TOKEN=user-edited-agent-token-0123456789abcdef\n"
     )
     secrets.write_text(edited, encoding="utf-8")
     secrets.chmod(0o640)
@@ -761,10 +776,46 @@ def test_init_secrets_never_overwrites_an_existing_file(tmp_path):
         assert value not in output
 
 
-_COMPLETE_SECRETS = {
+@needs_bash
+def test_init_secrets_appends_missing_api_tokens_to_an_older_file(tmp_path):
+    """Nâng cấp: file cũ (chỉ có 3 key Neo4j/watchtower) → nối thêm token API, giữ nguyên phần cũ."""
+    repo = _make_repo(tmp_path, INIT_SECRETS_SCRIPT)
+    secrets = repo / SECRETS_FILE_NAME
+    old = "".join(f"{k}={v}\n" for k, v in _OLD_SECRETS.items())
+    secrets.write_text(old.rstrip("\n"), encoding="utf-8")  # file cũ không có newline cuối
+    secrets.chmod(0o600)
+
+    res = _run_init(repo)
+    assert res.returncode == 0, res.stderr
+    text = secrets.read_text(encoding="utf-8")
+    assert text.startswith(old.rstrip("\n") + "\n"), "phần cũ phải giữ nguyên từng byte"
+    values = _dotenv_values(secrets)
+    assert set(values) == _secret_keys()
+    for key, value in _OLD_SECRETS.items():
+        assert values[key] == value
+    assert re.fullmatch(r"[0-9a-f]{64}", values["RAG_API_TOKEN"])
+    assert re.fullmatch(r"[0-9a-f]{64}", values["AGENT_API_TOKEN"])
+    assert values["RAG_API_TOKEN"] != values["AGENT_API_TOKEN"]
+    assert _mode(secrets) == 0o600
+    assert "RAG_API_TOKEN" in res.stdout
+    assert values["RAG_API_TOKEN"] not in res.stdout + res.stderr
+    assert sorted(p.name for p in repo.iterdir()) == [SECRETS_FILE_NAME, "scripts"]
+
+    # Chạy lại: không nối thêm lần nữa.
+    again = _run_init(repo)
+    assert again.returncode == 0, again.stderr
+    assert secrets.read_text(encoding="utf-8") == text
+
+
+_OLD_SECRETS = {
     "NEO4J_PASSWORD": "Valid-Pass_123",
     "NEO4J_AUTH": "neo4j/Valid-Pass_123",
     "WATCHTOWER_HTTP_API_TOKEN": "Valid-Token_456",
+}
+_COMPLETE_SECRETS = {
+    **_OLD_SECRETS,
+    "RAG_API_TOKEN": "Valid-Rag-Token_0123456789abcdef0123",
+    "AGENT_API_TOKEN": "Valid-Agent-Token_0123456789abcdef0123",
 }
 
 
@@ -781,6 +832,9 @@ _COMPLETE_SECRETS = {
                              "NEO4J_AUTH": "neo4j/Valid$Pass_1"}, {"NEO4J_PASSWORD"}),
         ("short-password", {**_COMPLETE_SECRETS, "NEO4J_PASSWORD": "Sh0rt_x", "NEO4J_AUTH": "neo4j/Sh0rt_x"},
          {"NEO4J_PASSWORD"}),
+        # Dòng token có nhưng rỗng: người dùng cố ý để trống → báo lỗi, không tự điền.
+        ("empty-api-token", {**_COMPLETE_SECRETS, "AGENT_API_TOKEN": ""}, {"AGENT_API_TOKEN"}),
+        ("short-api-token", {**_COMPLETE_SECRETS, "RAG_API_TOKEN": "short-token"}, {"RAG_API_TOKEN"}),
     ],
 )
 def test_init_secrets_rejects_an_existing_but_unusable_file_without_touching_it(tmp_path, case, content, expected_keys):

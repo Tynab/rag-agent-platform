@@ -34,6 +34,8 @@ def _load_agent_app():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sys.modules[name] = module
+        # TrustedHost (AUTH): TestClient gửi Host "testserver".
+        module.ALLOWED_HOSTS = [*module.ALLOWED_HOSTS, "testserver"]
     return sys.modules[name]
 
 
@@ -77,6 +79,8 @@ def env(tmp_path, monkeypatch):
     db_path = tmp_path / "db" / "workflows.sqlite3"
     monkeypatch.setenv("WORKFLOW_DB_PATH", str(db_path))
     monkeypatch.setattr(app_mod, "_store", None)
+    monkeypatch.setattr(app_mod, "_RESUME_ON_RESTART", False)
+    monkeypatch.setattr(app_mod, "_WORKFLOW_MAX_QUEUE", 0)  # M12: không giới hạn trong test cũ
     # Hàng đợi + worker mới cho mỗi test (C2) — không dùng lại worker của test khác.
     monkeypatch.setattr(app_mod, "_run_queue", None)
     monkeypatch.setattr(app_mod, "MEMORY_DIR", str(tmp_path / "memory"))
@@ -330,7 +334,7 @@ def _write_artifact(env, wid, role, rel, content):
 
 
 def test_reconstruct_without_completion_line_reports_interrupted(env):
-    wid = "old-run-1"
+    wid = "11111111-2222-4333-8444-555555555551"  # L5: chỉ UUID mới đọc disk
     _write_artifact(env, wid, "fe", "_output.md", "FE output")
     _write_artifact(env, wid, "fe", "src/App.tsx", "export {}")
     with TestClient(app_mod.app) as client:
@@ -346,7 +350,7 @@ def test_reconstruct_without_completion_line_reports_interrupted(env):
 
 
 def test_reconstruct_with_completion_line_keeps_logged_status(env):
-    wid = "old-run-2"
+    wid = "11111111-2222-4333-8444-555555555552"
     _write_artifact(env, wid, "be", "_output.md", "BE output")
     log = env.tmp / "memory" / "episodic" / "workflow_runs.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -505,7 +509,12 @@ def test_agent_step_runs_single_step_with_request_fields(env, monkeypatch):
         })
     assert r.status_code == 200
     ba = app_mod.AGENTS["ba"]
-    assert r.json() == {"role": "ba", "name": ba.name, "model": ba.model, "output": "BA output"}
+    body = r.json()
+    # P4: response thêm ok/error/metrics (additive).
+    assert {k: body[k] for k in ("role", "name", "model", "output")} == {
+        "role": "ba", "name": ba.name, "model": ba.model, "output": "BA output"
+    }
+    assert body["ok"] is True and body["error"] is None
     (kw,) = calls
     assert kw["role"] == "ba" and kw["project"] == "crm" and kw["extra_context"] == "ctx"
     assert kw["prev_outputs"] == {"pm": "PM out"} and kw["tech_stack"] == ["nestjs"]

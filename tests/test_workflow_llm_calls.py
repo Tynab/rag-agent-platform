@@ -115,7 +115,9 @@ def test_file_generation_reasoning_model_gets_headroom_clamped_to_ctx(monkeypatc
     monkeypatch.setattr(workflow, "OLLAMA_NUM_CTX", 4096)
     rec = _install(monkeypatch, "```ts\nx\n```")
     workflow._generate_one_file("a.ts", "a", "typescript", _agent("fe", REASONING_MODEL), "http://x", None)
-    assert rec.instances[0]["num_predict"] == 4096   # 3000 × 2 kẹp ở num_ctx
+    # 3000 × 2 kẹp ở num_ctx, rồi M7: trừ prompt ước lượng + lề → không bao giờ chạm 4096.
+    cap = rec.instances[0]["num_predict"]
+    assert llm.MIN_NUM_PREDICT <= cap <= 4096 - llm.NUM_PREDICT_MARGIN_TOKENS
 
 
 @pytest.mark.parametrize("think,expected_cap", [(True, 6000), (False, 3000)])
@@ -177,7 +179,9 @@ def test_artifact_fallback_single_call_uses_report_cap(monkeypatch, caps):
     out = workflow._generate_artifacts_multi_turn(
         "be", _agent("be", PLAIN_MODEL), "http://x", "ctx", "task", ["nestjs"],
     )
-    assert out.startswith("fallback single-call output")
+    # M8: output coding role luôn mở đầu bằng khối tóm tắt sinh bằng code.
+    assert out.startswith("## Output Summary")
+    assert "fallback single-call output" in out
     assert rec.instances[0]["num_predict"] == 5000
 
 

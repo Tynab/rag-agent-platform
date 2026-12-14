@@ -36,6 +36,8 @@ def _load_agent_app():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sys.modules[name] = module
+        # TrustedHost (AUTH): TestClient gửi Host "testserver".
+        module.ALLOWED_HOSTS = [*module.ALLOWED_HOSTS, "testserver"]
     return sys.modules[name]
 
 
@@ -118,6 +120,8 @@ def qenv(tmp_path, monkeypatch):
     """Cô lập app + hàng đợi mới cho mỗi test; teardown mở mọi cổng rồi chờ worker thoát."""
     monkeypatch.setenv("WORKFLOW_DB_PATH", str(tmp_path / "db" / "workflows.sqlite3"))
     monkeypatch.setattr(app_mod, "_store", None)
+    monkeypatch.setattr(app_mod, "_RESUME_ON_RESTART", False)
+    monkeypatch.setattr(app_mod, "_WORKFLOW_MAX_QUEUE", 0)  # M12: không giới hạn trong test cũ
     monkeypatch.setattr(app_mod, "_run_queue", None)
     monkeypatch.setattr(app_mod, "_WORKFLOW_CONCURRENCY", 1)
     monkeypatch.setattr(app_mod, "MEMORY_DIR", str(tmp_path / "memory"))
@@ -420,10 +424,11 @@ def test_cancel_unknown_is_404_and_finished_is_409(qenv):
             assert status in r.json()["detail"]
             assert _get(client, wid)["status"] == status  # không bị đổi
         # Run cũ chỉ còn trên disk (W2) luôn là đã kết thúc → 409, không phải 404.
-        p = qenv.tmp / "artifacts" / "disk-only" / "fe" / "_output.md"
+        disk_only = "0b8f3c1e-2d4a-4e5f-9a6b-7c8d9e0f1a2b"  # L5: dựng lại từ disk chỉ với UUID
+        p = qenv.tmp / "artifacts" / disk_only / "fe" / "_output.md"
         p.parent.mkdir(parents=True)
         p.write_text("FE", encoding="utf-8")
-        assert _cancel(client, "disk-only").status_code == 409
+        assert _cancel(client, disk_only).status_code == 409
 
 
 def test_cancel_orphan_active_record_without_worker(qenv):
@@ -574,8 +579,9 @@ def test_regen_loop_honours_cancel(qenv, monkeypatch):
 
     def regen(role, **kw):
         regen_calls.append(role)
-        if role == "be":
-            # Hủy đến trong lúc agent đầu tiên của vòng regen đang chạy.
+        if role == "fe":
+            # Hủy đến trong lúc agent đầu tiên của vòng regen đang chạy (M11: thứ tự pipeline
+            # → fe chạy trước be).
             assert app_mod.cancel_workflow(_only_workflow_id())["status"] == "running"
         return f"{role.upper()} v2"
 
@@ -585,9 +591,9 @@ def test_regen_loop_honours_cancel(qenv, monkeypatch):
         _wait_finished(A)
         ra = _get(client, A)
     # Agent đang chạy hoàn tất (output được giữ), không agent/clarifier nào chạy tiếp.
-    assert regen_calls == ["be"]
+    assert regen_calls == ["fe"]
     assert ra["status"] == "cancelled" and ra["error"] == app_mod.CANCELLED_ERROR
-    assert ra["step_outputs"]["be"] == "BE v2" and ra["step_outputs"]["clarifier"] == "clarifier của A"
+    assert ra["step_outputs"]["fe"] == "FE v2" and ra["step_outputs"]["clarifier"] == "clarifier của A"
 
 
 # ── Regen: lỗi không ghi đè output cũ; thành công gỡ khỏi failed_steps ─────────
