@@ -1,0 +1,3 @@
+{"question": "Luồng refresh token hoạt động thế nào?", "project": "crm", "module": "auth", "expected": [{"relative_path": "auth/login.md", "contains": "refresh token"}]}
+{"question": "Số hóa đơn được đánh theo quy tắc nào?", "project": "crm", "expected": [{"relative_path": "billing/invoice.md"}]}
+{"question": "Class TenantGuard chặn ghi chéo tenant ở đâu?", "project": "crm", "expected": [{"relative_path": "billing/guard.py"}, {"relative_path": "docs/multi-tenant.md", "contains": "TenantGuard"}]}

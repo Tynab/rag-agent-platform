@@ -38,8 +38,10 @@ Biến môi trường (đều đã truyền qua khối environment: của agent-
 
 Hàm xuất khẩu
 -------------
-    make_chat(model, ...)                 → ChatOllama có timeout thật
-    num_predict_for(kind, model, ...)     → int | None (trần token đã tính headroom)
+    make_chat(model, ...)                 → ChatOllama có timeout thật (+ format JSON schema tuỳ chọn)
+    num_predict_for(kind, model, ...)     → int | None (trần token đã tính headroom và
+                                            phần cửa sổ num_ctx còn lại sau prompt — M7)
+    invoke_llm(chat, messages, ...)       → response (retry/backoff + breaker + metric — P4/M14)
     filegen_reasoning()                   → bool | None (giá trị FILEGEN_THINK)
     is_reasoning_model(model)             → bool
     hit_token_cap(response)               → bool (Ollama dừng vì chạm num_predict)
@@ -52,9 +54,12 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Literal
 
+import agent_metrics
 from langchain_ollama import ChatOllama
+from resilience import call_with_retry, current_step, is_infra_error
 
 logger = logging.getLogger("agent-llm")
 
@@ -120,6 +125,14 @@ _THINKING_HEADROOM = 2
 
 CallKind = Literal["planner", "filegen", "report"]
 
+# M7 — phần cửa sổ num_ctx chừa lại ngoài prompt ước lượng + num_predict (sai số của bộ
+# ước lượng token, template chat của model, token đặc biệt).
+NUM_PREDICT_MARGIN_TOKENS = 256
+# Sàn num_predict khi prompt gần đầy cửa sổ — vẫn cho model trả lời ngắn thay vì 0.
+MIN_NUM_PREDICT = 256
+# Cảnh báo khi prompt_eval_count + eval_count chiếm >= tỷ lệ này của num_ctx.
+CONTEXT_WARN_RATIO = 0.9
+
 
 def is_reasoning_model(model: str) -> bool:
     """True nếu tên *model* khớp một chuỗi con trong REASONING_MODELS."""
@@ -146,6 +159,7 @@ def num_predict_for(
     *,
     num_ctx: int | None = None,
     reasoning: bool | None = None,
+    prompt_tokens: int | None = None,
 ) -> int | None:
     """Trần num_predict cho một lời gọi loại *kind* với *model*.
 
@@ -153,6 +167,10 @@ def num_predict_for(
     - Lời gọi sẽ suy luận — reasoning=True, hoặc reasoning=None với reasoning model —
       được nhân _THINKING_HEADROOM. reasoning=False tắt thinking → không cần headroom.
     - Kẹp tối đa *num_ctx* nếu có.
+    - M7: có *prompt_tokens* (ước lượng bằng token_budget.estimate_tokens) và *num_ctx* →
+      trần = min(trần, num_ctx − prompt_tokens − NUM_PREDICT_MARGIN_TOKENS), sàn
+      MIN_NUM_PREDICT. Ollama cắt prompt khi prompt + num_predict vượt num_ctx — trước
+      đây trần 16k với num_ctx 32k và prompt 20k làm mất đầu prompt (system rules).
     """
     base = _base_num_predict(kind)
     if base <= 0:
@@ -161,6 +179,15 @@ def num_predict_for(
     cap = base * _THINKING_HEADROOM if thinking else base
     if num_ctx and num_ctx > 0:
         cap = min(cap, num_ctx)
+        if prompt_tokens is not None:
+            available = num_ctx - max(0, prompt_tokens) - NUM_PREDICT_MARGIN_TOKENS
+            if available < MIN_NUM_PREDICT:
+                logger.warning(
+                    "Prompt ước lượng %d token gần đầy num_ctx=%d (%s, model=%s) — num_predict "
+                    "chỉ còn sàn %d; output có thể bị cắt cụt.",
+                    prompt_tokens, num_ctx, kind, model, MIN_NUM_PREDICT,
+                )
+            cap = min(cap, max(MIN_NUM_PREDICT, available))
     return cap
 
 
@@ -177,11 +204,13 @@ def make_chat(
     temperature: float = 0.1,
     num_predict: int | None = None,
     reasoning: bool | None = None,
+    format: str | dict[str, Any] | None = None,  # noqa: A002 — tên field của ChatOllama
 ) -> ChatOllama:
     """Tạo ChatOllama với timeout httpx thật (client_kwargs) và tuỳ chọn sinh.
 
     *base_url* None → OLLAMA_BASE_URL. *num_ctx*/*num_predict* None → không truyền
     (dùng mặc định Ollama). *reasoning* None → không truyền (model tự quyết thinking).
+    *format* ("json" hoặc JSON schema dict) → structured output của Ollama (L1, planner).
     `client_kwargs` là dict MỚI mỗi lần: ChatOllama._set_clients ghi thêm auth header
     vào dict này, dùng chung giữa các instance sẽ rò header từ base_url này sang khác.
     """
@@ -197,7 +226,76 @@ def make_chat(
         kwargs["num_predict"] = num_predict
     if reasoning is not None:
         kwargs["reasoning"] = reasoning
+    if format is not None:
+        kwargs["format"] = format
     return ChatOllama(**kwargs)
+
+
+def _usage(response: object) -> tuple[int, int]:
+    """(prompt_eval_count, eval_count) từ response_metadata của Ollama; thiếu → 0."""
+    meta = getattr(response, "response_metadata", None) or {}
+    if not isinstance(meta, dict):
+        return 0, 0
+
+    def _int(key: str) -> int:
+        value = meta.get(key)
+        return value if isinstance(value, int) and value > 0 else 0
+
+    return _int("prompt_eval_count"), _int("eval_count")
+
+
+def invoke_llm(
+    chat: Any,
+    messages: list[Any],
+    *,
+    kind: CallKind,
+    model: str,
+    num_ctx: int | None = None,
+    label: str = "",
+) -> Any:
+    """Gọi ``chat.invoke(messages)`` với retry/backoff + circuit breaker (resilience.py).
+
+    - Lỗi hạ tầng (kết nối, timeout, HTTP 5xx) được thử lại LLM_MAX_RETRIES lần với
+      exponential backoff + jitter; hết lượt → raise (breaker mở → CircuitOpenError).
+    - Hủy / hạn chót của run được kiểm tra trước mỗi lần thử.
+    - Ghi metric Prometheus (độ trễ, token, lỗi, retry) và metric của bước hiện tại
+      (prompt_eval_count / eval_count / retries — lưu vào workflow record).
+    - M7: log prompt_eval_count / eval_count; cảnh báo khi tổng >= CONTEXT_WARN_RATIO·num_ctx.
+    """
+    what = f"LLM {kind} model={model}" + (f" ({label})" if label else "")
+
+    def _attempt() -> Any:
+        started = time.monotonic()
+        try:
+            return chat.invoke(messages)
+        finally:
+            agent_metrics.observe_llm_call(kind, model, time.monotonic() - started)
+
+    response = call_with_retry(
+        _attempt,
+        what=what,
+        on_retry=lambda exc: agent_metrics.inc_llm_retry(kind, model),
+        on_error=lambda exc: agent_metrics.inc_llm_error(kind, model, is_infra_error(exc)),
+    )
+    prompt_tokens, completion_tokens = _usage(response)
+    agent_metrics.add_llm_tokens(kind, model, prompt_tokens, completion_tokens)
+    scope = current_step()
+    if scope is not None:
+        scope.record_usage(prompt_tokens, completion_tokens)
+    if prompt_tokens or completion_tokens:
+        logger.info(
+            "%s: prompt_eval_count=%d eval_count=%d num_ctx=%s",
+            what, prompt_tokens, completion_tokens, num_ctx,
+        )
+        if num_ctx and prompt_tokens + completion_tokens >= CONTEXT_WARN_RATIO * num_ctx:
+            if scope is not None:
+                scope.near_context_limit = True
+            logger.warning(
+                "%s: dùng %d/%d token (>= %d%% cửa sổ num_ctx) — prompt có thể đã bị Ollama "
+                "cắt hoặc output bị cụt; cân nhắc giảm context hoặc tăng OLLAMA_CONTEXT_LENGTH.",
+                what, prompt_tokens + completion_tokens, num_ctx, int(CONTEXT_WARN_RATIO * 100),
+            )
+    return response
 
 
 def hit_token_cap(response: object) -> bool:

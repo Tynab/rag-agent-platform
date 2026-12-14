@@ -104,8 +104,11 @@ def env(tmp_path, monkeypatch):
         (proj / name).write_text(text, encoding="utf-8")
 
     def embedded():
-        """Mọi text đã gửi đi embed (phẳng) rồi xóa log."""
-        texts = [t for req in state["requests"] for t in req]
+        """Mọi chunk đã gửi đi embed (phẳng) rồi xóa log.
+
+        M3: văn bản embed = breadcrumb "file › H1" + "\n\n" + chunk → bỏ breadcrumb để so
+        với nội dung chunk (breadcrumb không bao giờ chứa "\n\n")."""
+        texts = [t.split("\n\n", 1)[1] for req in state["requests"] for t in req]
         state["requests"].clear()
         return texts
 

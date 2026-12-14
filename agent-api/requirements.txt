@@ -5,7 +5,12 @@ pydantic>=2.7.0,<3.0.0
 # Security (Dependabot): cận dưới = bản đầu tiên đã vá mọi GHSA đang mở cho gói đó
 # (pypdf ≥6.21.4, langchain-core ≥1.3.3, langgraph ≥1.0.10, requests ≥2.33.0...).
 requests>=2.33.0,<3.0.0
-langchain>=1.3.9,<2.0.0
+# L8: bỏ gói `langchain` (meta-package) — agent-api chỉ import langchain_core/langchain_ollama/
+# langgraph; giữ nó chỉ làm image to hơn và thêm bề mặt CVE.
 langchain-core>=1.4.7,<2.0.0
 langchain-ollama>=1.0.0,<2.0.0
 langgraph>=1.0.10,<2.0.0
+# M14: GET /metrics (Prometheus text format). agent_metrics.py tự tắt metric nếu thiếu gói.
+prometheus_client>=0.20.0,<1.0.0
+# M14: static check YAML cho artifact (.yml/.yaml) — vốn là dependency của langchain-core.
+PyYAML>=6.0,<7.0

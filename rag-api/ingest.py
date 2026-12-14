@@ -16,9 +16,17 @@ Quy trình xử lý chi tiết
         .xml .html .py .js .ts .go .rs .java .cs .sh .sql .log
 
     split_documents()
-        Chia tài liệu thành chunk bằng RecursiveCharacterTextSplitter.
-        Kích thước chunk và overlap lấy từ biến môi trường CHUNK_SIZE và
-        CHUNK_OVERLAP. Mỗi chunk giữ lại metadata nguồn.
+        Chia tài liệu thành chunk theo loại file (M3):
+        - Markdown: tách theo heading (#..######, bỏ qua heading trong code fence) trước,
+          rồi mới cắt theo độ dài; breadcrumb "file › H1 › H2" lưu ở payload `section`.
+        - Code (.py .js .jsx .ts .tsx .java .go .rs .cs): RecursiveCharacterTextSplitter
+          .from_language (tách theo class/def/function); .sql/.sh dùng splitter mặc định
+          vì langchain chưa hỗ trợ.
+        - PDF: gộp mọi trang của một file rồi mới cắt (chunk không còn bị cắt cụt ở biên
+          trang), payload giữ `page_start`/`page_end` (đánh số từ 1) để trích dẫn.
+        Văn bản được EMBED (dense + sparse) = breadcrumb + "\n\n" + chunk; payload
+        `page_content` vẫn là chunk nguyên văn. Kích thước chunk/overlap: CHUNK_SIZE /
+        CHUNK_OVERLAP, đơn vị theo CHUNK_LENGTH_UNIT (chars mặc định | tokens ước lượng).
 
     _run_async_pipeline()
         Pipeline bất đồng bộ sử dụng asyncio + httpx gọi trực tiếp đến
@@ -44,7 +52,7 @@ Quy trình xử lý chi tiết
 Idempotency & ingest tăng dần
 -----------------------------
 make_point_id() sinh UUID5 tất định từ tổ hợp (relative_path, loader_index,
-chunk_index, content_hash, embedding_model). Ingest không-reset tra trước các ID
+chunk_index, content_hash, section, embedding_model). Ingest không-reset tra trước các ID
 đã có trong collection (retrieve theo trang, không lấy payload/vector) và chỉ
 embed + upsert chunk có ID mới → chạy lại /ingest khi không có gì đổi KHÔNG gọi
 Ollama lần nào (`skipped_unchanged` trong response).
@@ -54,9 +62,27 @@ Tập giữ lại là MỌI chunk hiện tại (mới + không đổi), không c
 Lưu ý: payload của chunk không đổi KHÔNG được ghi lại (doc_type/module suy luận,
 source_path, created_at giữ giá trị lần embed đầu) — sau khi đổi luật suy luận
 metadata hoặc RAW_DATA_DIR, chạy /reset-ingest để làm mới.
-reset=True embed lại toàn bộ; collection cũ chỉ bị xóa khi batch embed THẬT đầu tiên
-thành công → Ollama down / EMBEDDING_MODEL mới chưa pull thì index cũ được giữ nguyên
-(response có failed_batches + batch_error) thay vì bị xóa trắng.
+reset=True (M5 blue/green): embed lại toàn bộ vào một collection VẬT LÝ MỚI
+`{collection}__v{unix_ms}`; chỉ khi MỌI batch thành công thì alias Qdrant `{collection}`
+mới được trỏ sang collection mới (thao tác alias nguyên tử) rồi collection vật lý cũ mới
+bị xóa. Reset lỗi (Ollama down, model chưa pull, một batch lỗi...) → index cũ giữ nguyên,
+collection mới bị xóa (response: reset_applied=false, failed_batches, batch_error).
+Truy vấn luôn dùng tên `{collection}` (alias). Collection thật cũ cùng tên (tạo trước
+khi có blue/green) bị xóa ngay trước khi tạo alias — cửa sổ trống chỉ vài ms.
+
+Định dạng collection (M2 hybrid)
+--------------------------------
+Collection mới: named dense vector "dense" (COSINE) + sparse vector "sparse"
+(Modifier.IDF, xem rag_sparse.py) + payload index keyword cho module/project/doc_type
+(M6). Collection CŨ (một vector dense không tên, tạo trước thay đổi này) vẫn dùng được:
+ingest không-reset ghi tiếp đúng định dạng cũ, truy vấn chỉ-dense kèm cảnh báo — chạy
+POST /reset-ingest một lần để chuyển sang hybrid.
+
+Khóa theo project (M5)
+----------------------
+Hai lần ingest CÙNG project không chạy song song: lần sau nhận ProjectBusyError (API trả
+HTTP 409) thay vì chen vào giữa pipeline của lần trước. Ingest toàn bộ (project=None) bỏ
+qua project đang bận (status "busy" trong details).
 
 Metadata của mỗi chunk trong Qdrant
 ------------------------------------
@@ -88,8 +114,13 @@ Các biến môi trường sử dụng
     OLLAMA_BASE_URL       — URL Ollama server
     QDRANT_URL            — URL Qdrant server
     COLLECTION_NAME       — tiền tố tên collection
-    CHUNK_SIZE            — kích thước chunk (ký tự)
-    CHUNK_OVERLAP         — overlap giữa chunk kề nhau (ký tự)
+    CHUNK_SIZE            — kích thước chunk (đơn vị theo CHUNK_LENGTH_UNIT)
+    CHUNK_OVERLAP         — overlap giữa chunk kề nhau (cùng đơn vị)
+    CHUNK_LENGTH_UNIT     — "chars" (mặc định, như trước) | "tokens" (ước lượng offline:
+                            mỗi từ ~ceil(len/4) token, mỗi dấu câu 1 token)
+    EMBED_QUERY_INSTRUCTION — instruction cho câu hỏi kiểu Qwen3-Embedding
+                            ("Instruct: ...\nQuery: ..."); rỗng = mặc định, "off"/"none"
+                            = tắt (model embedding không dùng instruction). Tài liệu không đổi.
     UPSERT_BATCH_SIZE     — số vector upsert vào Qdrant mỗi batch
     INGEST_EMBED_WORKERS  — số request embed asyncio đồng thời
     INGEST_EMBED_RETRIES  — số lần thử embed một batch lúc ingest (mặc định 3)
@@ -104,13 +135,18 @@ Các biến môi trường sử dụng
 """
 
 import asyncio
+import bisect
 import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 import re
+import threading
+import time
 import uuid
+import warnings
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -120,12 +156,28 @@ from types import ModuleType
 from typing import Any
 
 import httpx
+import rag_metrics
 from langchain_community.document_loaders import Docx2txtLoader, PyPDFLoader, TextLoader
 from langchain_core.documents import Document
 from langchain_ollama import ChatOllama
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 from qdrant_client import AsyncQdrantClient, QdrantClient
-from qdrant_client.http.models import Distance, ExtendedPointId, PointIdsList, PointStruct, VectorParams
+from qdrant_client.http.models import (
+    CreateAlias,
+    CreateAliasOperation,
+    DeleteAlias,
+    DeleteAliasOperation,
+    Distance,
+    ExtendedPointId,
+    Modifier,
+    PayloadSchemaType,
+    PointIdsList,
+    PointStruct,
+    SparseVector,
+    SparseVectorParams,
+    VectorParams,
+)
+from rag_sparse import document_sparse
 
 
 def _require_env(name: str) -> str:
@@ -154,6 +206,29 @@ EMBEDDING_MODEL = _require_env("EMBEDDING_MODEL")
 CHUNK_SIZE = int(_require_env("CHUNK_SIZE"))
 CHUNK_OVERLAP = int(_require_env("CHUNK_OVERLAP"))
 UPSERT_BATCH_SIZE = int(_require_env("UPSERT_BATCH_SIZE"))
+# M3: đơn vị đo CHUNK_SIZE/CHUNK_OVERLAP. "chars" (mặc định) giữ nguyên ngữ nghĩa cũ;
+# "tokens" dùng ước lượng token offline (_approx_tokens) — không tải tokenizer nào.
+CHUNK_LENGTH_UNIT: str = os.environ.get("CHUNK_LENGTH_UNIT", "chars").strip().lower() or "chars"
+# M1: Qwen3-Embedding được huấn luyện với instruction cho phía CÂU HỎI
+# ("Instruct: {task}\nQuery: {q}"); tài liệu embed nguyên văn (không cần re-ingest).
+# Chuỗi rỗng = tắt prefix (dùng cho model embedding không cần instruction).
+_DEFAULT_EMBED_QUERY_INSTRUCTION = (
+    "Given a technical question about a software project, retrieve relevant passages "
+    "from the project's technical documentation and source code that answer the question"
+)
+
+
+def _embed_query_instruction(raw: str | None) -> str:
+    """Rỗng/không đặt → mặc định (compose luôn truyền biến, kể cả rỗng); off/none → tắt."""
+    value = (raw or "").strip()
+    if not value:
+        return _DEFAULT_EMBED_QUERY_INSTRUCTION
+    if value.lower() in {"off", "none", "false", "0", "disabled"}:
+        return ""
+    return value
+
+
+EMBED_QUERY_INSTRUCTION: str = _embed_query_instruction(os.environ.get("EMBED_QUERY_INSTRUCTION"))
 # Số batch embed/upsert chạy đồng thời trong asyncio pipeline.
 # Giá trị này cân bằng giữa hiệu suất và ổn định GPU — tăng khi có nhiều
 # GPU/CPU sẵn có và OLLAMA_NUM_PARALLEL lớn.
@@ -284,6 +359,7 @@ SUPPORTED_TEXT_EXTENSIONS = {
     ".yaml",
     ".xml",
     ".html",
+    ".markdown",
     ".htm",
     ".sql",
     ".py",
@@ -380,38 +456,217 @@ def load_documents(raw_data_dir: str = RAW_DATA_DIR) -> list[Document]:
     return docs
 
 
-def split_documents(docs: list[Document]) -> list[Document]:
-    """
-    Cắt nhỏ tài liệu thành chunk dùng RecursiveCharacterTextSplitter.
+# ── Chia chunk (M3) ────────────────────────────────────────────────────────────
 
-    Separator ưu tiên heading Markdown („\n# “, „\n## “ …) để giữ
-    cấu trúc tài liệu kỹ thuật vốn có heading phân cấp rõ ràng.
-    Mỗi chunk được đính thêm: chunk_index, content_hash (SHA-256),
-    chunk_size, chunk_overlap, embedding_model để hỗ trợ tra cứu và debug.
-    """
-    splitter = RecursiveCharacterTextSplitter(
+# Breadcrumb "file › H1 › H2" — gắn TRƯỚC văn bản được embed (dense + sparse) và lưu ở
+# payload `section`; payload `page_content` giữ nguyên chunk gốc.
+BREADCRUMB_SEP = " › "
+_EMBED_TEXT_SEP = "\n\n"
+_MD_EXTENSIONS = frozenset({"md", "markdown"})
+# Ngôn ngữ langchain hỗ trợ tách theo cú pháp (class/def/function...). .sql/.sh không có
+# trong langchain_text_splitters.Language → dùng splitter mặc định.
+_CODE_LANGUAGES: dict[str, Language] = {
+    "py": Language.PYTHON,
+    "js": Language.JS,
+    "jsx": Language.JS,
+    "ts": Language.TS,
+    "tsx": Language.TS,
+    "java": Language.JAVA,
+    "go": Language.GO,
+    "rs": Language.RUST,
+    "cs": Language.CSHARP,
+}
+_DEFAULT_SEPARATORS = ["\n# ", "\n## ", "\n### ", "\n#### ", "\n\n", "\n", ". ", " ", ""]
+_TOKEN_PIECE_RE = re.compile(r"\w+|[^\w\s]")
+_MD_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+_MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Nối các trang PDF trước khi cắt chunk.
+_PDF_PAGE_JOIN = "\n\n"
+
+
+def _approx_tokens(text: str) -> int:
+    """Ước lượng số token OFFLINE (không tải tokenizer): mỗi từ ~ceil(len/4) token
+    (BPE tách từ dài/tiếng Việt có dấu thành nhiều mảnh), mỗi dấu câu 1 token."""
+    total = 0
+    for piece in _TOKEN_PIECE_RE.findall(text):
+        total += math.ceil(len(piece) / 4) if (piece[0].isalnum() or piece[0] == "_") else 1
+    return total
+
+
+def _length_function() -> Any:
+    return _approx_tokens if CHUNK_LENGTH_UNIT == "tokens" else len
+
+
+def _make_splitter(file_type: str, *, add_start_index: bool = False) -> RecursiveCharacterTextSplitter:
+    """Splitter theo loại file; đọc CHUNK_SIZE/CHUNK_OVERLAP lúc gọi (test monkeypatch được)."""
+    length_function = _length_function()
+    language = Language.MARKDOWN if file_type in _MD_EXTENSIONS else _CODE_LANGUAGES.get(file_type)
+    if language is not None:
+        return RecursiveCharacterTextSplitter.from_language(
+            language,
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
+            length_function=length_function,
+            add_start_index=add_start_index,
+        )
+    return RecursiveCharacterTextSplitter(
+        separators=_DEFAULT_SEPARATORS,
         chunk_size=CHUNK_SIZE,
         chunk_overlap=CHUNK_OVERLAP,
-        separators=[
-            "\n# ",
-            "\n## ",
-            "\n### ",
-            "\n#### ",
-            "\n\n",
-            "\n",
-            ". ",
-            " ",
-            "",
-        ],
+        length_function=length_function,
+        add_start_index=add_start_index,
     )
 
-    chunks = splitter.split_documents(docs)
+
+def _breadcrumb_root(doc: Document) -> str:
+    return str(doc.metadata.get("relative_path") or doc.metadata.get("source_file") or "")
+
+
+def _markdown_sections(text: str) -> list[tuple[list[str], str]]:
+    """Tách Markdown theo heading ATX (# .. ######), giữ NGUYÊN VĂN nội dung.
+
+    Trả về [(danh sách heading cha→con, văn bản section)]. Heading trong code fence
+    (``` / ~~~) bị bỏ qua. Section chỉ có dòng heading (vd. "# Tiêu đề" ngay trước
+    "## Mục con") được gộp vào section kế tiếp để không sinh chunk rỗng nghĩa.
+
+    Không dùng MarkdownHeaderTextSplitter của langchain vì nó nối lại các dòng bằng
+    "  \\n" (mất dòng trống phân đoạn, bảng/list bị biến dạng) — chunk phải giữ nguyên văn.
+    """
+    raw_sections: list[tuple[list[str], str]] = []
+    stack: list[tuple[int, str]] = []
+    headers: list[str] = []
+    buf: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        fence_match = _MD_FENCE_RE.match(bare)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+            buf.append(line)
+            continue
+        heading = _MD_HEADING_RE.match(bare) if fence is None else None
+        if heading:
+            if buf:
+                raw_sections.append((headers, "".join(buf)))
+            level = len(heading.group(1))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, heading.group(2).strip()))
+            headers = [title for _, title in stack]
+            buf = [line]
+        else:
+            buf.append(line)
+    if buf:
+        raw_sections.append((headers, "".join(buf)))
+
+    sections: list[tuple[list[str], str]] = []
+    carry = ""
+    last_headers: list[str] = []
+    for hdrs, body in raw_sections:
+        non_blank = [ln for ln in body.splitlines() if ln.strip()]
+        if not non_blank:
+            continue
+        if len(non_blank) == 1 and _MD_HEADING_RE.match(non_blank[0]):
+            carry += body if body.endswith("\n") else body + "\n"
+            last_headers = hdrs
+            continue
+        sections.append((hdrs, carry + body))
+        carry = ""
+    if carry:
+        sections.append((last_headers, carry))
+    return sections
+
+
+def _split_markdown(doc: Document) -> list[Document]:
+    splitter = _make_splitter("md")
+    root = _breadcrumb_root(doc)
+    out: list[Document] = []
+    for headers, text in _markdown_sections(doc.page_content):
+        section = BREADCRUMB_SEP.join([root, *headers]) if root else BREADCRUMB_SEP.join(headers)
+        for piece in splitter.split_text(text):
+            out.append(Document(page_content=piece, metadata={**doc.metadata, "section": section}))
+    return out
+
+
+def _split_plain(doc: Document) -> list[Document]:
+    """Code (theo ngôn ngữ) và văn bản thường: cắt theo độ dài, breadcrumb = đường dẫn file."""
+    splitter = _make_splitter(str(doc.metadata.get("file_type", "")))
+    section = _breadcrumb_root(doc)
+    return [
+        Document(page_content=piece, metadata={**doc.metadata, "section": section})
+        for piece in splitter.split_text(doc.page_content)
+    ]
+
+
+def _split_pdf(pages: list[Document]) -> list[Document]:
+    """Gộp mọi trang của một PDF rồi mới cắt chunk — chunk không bị cắt cụt ở biên trang.
+
+    Vị trí bắt đầu/kết thúc của chunk trong văn bản gộp được ánh xạ ngược ra số trang
+    (page_start/page_end, đánh số từ 1) để trích dẫn vẫn chỉ đúng trang.
+    """
+    pages = sorted(pages, key=lambda d: int(d.metadata.get("loader_index", 0) or 0))
+    starts: list[int] = []
+    numbers: list[int] = []
+    parts: list[str] = []
+    pos = 0
+    for i, page in enumerate(pages):
+        try:
+            number = int(page.metadata.get("page", i)) + 1
+        except (TypeError, ValueError):
+            number = i + 1
+        starts.append(pos)
+        numbers.append(number)
+        parts.append(page.page_content)
+        pos += len(page.page_content) + len(_PDF_PAGE_JOIN)
+    merged = _PDF_PAGE_JOIN.join(parts)
+    meta = {k: v for k, v in pages[0].metadata.items() if k not in ("page", "page_label", "start_index")}
+    meta["loader_index"] = 0
+    meta["section"] = _breadcrumb_root(pages[0])
+    splitter = _make_splitter("pdf", add_start_index=True)
+    out: list[Document] = []
+    for chunk in splitter.create_documents([merged], metadatas=[meta]):
+        start = max(0, int(chunk.metadata.pop("start_index", 0) or 0))
+        end = max(start, start + len(chunk.page_content) - 1)
+        chunk.metadata["page_start"] = numbers[max(0, bisect.bisect_right(starts, start) - 1)]
+        chunk.metadata["page_end"] = numbers[max(0, bisect.bisect_right(starts, end) - 1)]
+        out.append(chunk)
+    return out
+
+
+def split_documents(docs: list[Document]) -> list[Document]:
+    """
+    Cắt tài liệu thành chunk theo loại file (M3, xem docstring module):
+    Markdown theo heading → độ dài; code theo cú pháp ngôn ngữ; PDF gộp trang → độ dài.
+    Mỗi chunk có metadata `section` (breadcrumb "file › H1 › H2") và được đính thêm:
+    chunk_index, content_hash (SHA-256), chunk_size, chunk_overlap, embedding_model.
+    """
+    units: list[Document | list[Document]] = []
+    pdf_groups: dict[str, list[Document]] = {}
+    for doc in docs:
+        if doc.metadata.get("file_type") == "pdf":
+            pdf_key = str(doc.metadata.get("relative_path", ""))
+            if pdf_key not in pdf_groups:
+                pdf_groups[pdf_key] = []
+                units.append(pdf_groups[pdf_key])
+            pdf_groups[pdf_key].append(doc)
+        else:
+            units.append(doc)
+
+    chunks: list[Document] = []
+    for unit in units:
+        if isinstance(unit, list):
+            chunks.extend(_split_pdf(unit))
+        elif str(unit.metadata.get("file_type", "")) in _MD_EXTENSIONS:
+            chunks.extend(_split_markdown(unit))
+        else:
+            chunks.extend(_split_plain(unit))
 
     # A7: chunk_index đánh số THEO TỪNG FILE (0..n trong mỗi file) thay vì global
-    # toàn project. split_documents giữ nguyên thứ tự nên chunk cùng file nằm liền
-    # nhau. Lợi ích: thêm/xóa một file không làm dịch chunk_index của file khác →
-    # make_point_id của các chunk không đổi vẫn ổn định (idempotency thực sự).
-    # LƯU Ý: đổi cách đánh số ⇒ point_id thay đổi ⇒ cần /reset-ingest một lần.
+    # toàn project → thêm/xóa một file không làm dịch chunk_index của file khác.
     per_file_index: dict[tuple, int] = {}
     for chunk in chunks:
         key = (
@@ -436,10 +691,18 @@ def split_documents(docs: list[Document]) -> list[Document]:
     return chunks
 
 
+def embed_text_for(chunk: Document) -> str:
+    """Văn bản thực sự được embed (dense) và token hóa (sparse): breadcrumb + chunk."""
+    section = str(chunk.metadata.get("section") or "")
+    return f"{section}{_EMBED_TEXT_SEP}{chunk.page_content}" if section else chunk.page_content
+
+
 def make_point_id(chunk: Document) -> str:
     """
     UUID xác định (deterministic) để /ingest trở thành idempotent với các chunk không thay đổi.
     Chạy lại /ingest trên cùng file sẽ cập nhật cùng point ID thay vì tạo điểm trùng lặp.
+    `section` (breadcrumb) nằm trong ID vì nó là một phần văn bản được embed: đổi tên
+    heading cha → vector khác → phải embed lại dù chunk không đổi.
     """
     raw = "|".join(
         [
@@ -447,6 +710,7 @@ def make_point_id(chunk: Document) -> str:
             str(chunk.metadata.get("loader_index", "")),
             str(chunk.metadata.get("chunk_index", "")),
             str(chunk.metadata.get("content_hash", "")),
+            str(chunk.metadata.get("section", "")),
             str(chunk.metadata.get("embedding_model", "")),
         ]
     )
@@ -460,28 +724,133 @@ def batched(items: list[Document], batch_size: int) -> Iterable[list[Document]]:
         yield items[start: start + batch_size]
 
 
+# ── Trích xuất thực thể (M4) ─────────────────────────────────────────────────────
+
+# Mỗi lời gọi LLM nhận một "cửa sổ" chunk liên tiếp của CÙNG tài liệu tới ~N ký tự —
+# phủ toàn bộ tài liệu (trước đây chỉ 2000 ký tự đầu của 5 chunk đầu).
+_ENTITY_WINDOW_CHARS = 6000
+_ENTITY_MIN_LEN = 3
+# Thực thể quá chung chung → nối mọi chunk với nhau, làm nhiễu graph enrichment.
+_ENTITY_STOPWORDS = frozenset({
+    "api", "apis", "app", "application", "class", "client", "code", "component",
+    "components", "data", "database", "document", "feature", "features", "field", "file",
+    "function", "id", "ids", "module", "name", "other", "server", "service", "services",
+    "system", "systems", "table", "the", "type", "user", "users", "value", "and", "for",
+})
+
+
+def normalize_entity_name(name: Any) -> str:
+    """Tên hiển thị: bỏ khoảng trắng đầu/cuối, gộp khoảng trắng liên tiếp."""
+    return " ".join(str(name or "").split())
+
+
+def entity_key(name: Any) -> str:
+    """Khóa so khớp: tên đã chuẩn hóa + casefold ("JWT  Token" ≡ "jwt token")."""
+    return normalize_entity_name(name).casefold()
+
+
+def _clean_entities(raw: Any) -> list[dict]:
+    """Lọc output LLM: bỏ phần tử sai kiểu, tên < 3 ký tự, stopword ("API"...), trùng khóa."""
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+    for ent in raw:
+        if not isinstance(ent, dict):
+            continue
+        name = normalize_entity_name(ent.get("name"))
+        key = name.casefold()
+        if len(key) < _ENTITY_MIN_LEN or key in _ENTITY_STOPWORDS or key in seen:
+            continue
+        if not any(ch.isalnum() for ch in key):
+            continue
+        seen.add(key)
+        out.append({"name": name, "type": str(ent.get("type") or "Other")})
+    return out
+
+
+def _entity_pattern(key: str) -> re.Pattern:
+    body = r"\s+".join(re.escape(word) for word in key.split(" "))
+    return re.compile(rf"(?<!\w){body}(?!\w)")
+
+
+def entities_in_text(entities: list[dict], text: str) -> list[dict]:
+    """Thực thể xuất hiện trong *text* theo RANH GIỚI TỪ (không khớp chuỗi con:
+    "auth" không khớp "author"), không phân biệt hoa/thường, chịu khoảng trắng khác nhau."""
+    folded = text.casefold()
+    return [e for e in entities if _entity_pattern(entity_key(e.get("name"))).search(folded)]
+
+
+def _entity_windows(pairs: list[tuple]) -> list[list[tuple]]:
+    """Gom (chunk, point_id) liên tiếp thành cửa sổ tổng ≤ _ENTITY_WINDOW_CHARS ký tự."""
+    windows: list[list[tuple]] = []
+    current: list[tuple] = []
+    size = 0
+    for chunk, pid in pairs:
+        n = len(chunk.page_content)
+        if current and size + n > _ENTITY_WINDOW_CHARS:
+            windows.append(current)
+            current, size = [], 0
+        current.append((chunk, pid))
+        size += n + 2
+    if current:
+        windows.append(current)
+    return windows
+
+
 def _extract_entities_for_document(doc_text: str, llm: ChatOllama) -> list[dict]:
     """
-    Gọi LLM để trích xuất thực thể có tên từ văn bản tổng hợp của tài liệu.
+    Gọi LLM để trích xuất thực thể có tên từ một cửa sổ văn bản của tài liệu.
     Trả về danh sách dict {name, type}.  Lỗi trả về [] (không gây dừng ingest).
-    Mỗi Document gọi một lần (không phải mỗi Chunk) để giảm thời gian ingest.
     """
     prompt = (
         "Extract named entities (features, components, APIs, services, concepts) "
         "from this technical text.\n"
         'Return ONLY a JSON array: [{"name": "...", "type": "Feature|Component|API|Service|Concept|Other"}]\n'
+        "Use the exact spelling found in the text. Skip generic words (API, data, user, system).\n"
         "Return [] if none found. No explanation — just the JSON array.\n\n"
-        f"Text:\n{doc_text[:2000]}"
+        f"Text:\n{doc_text[:2 * _ENTITY_WINDOW_CHARS]}"
     )
     try:
         content = str(llm.invoke(prompt).content).strip()
         start = content.find("[")
         end = content.rfind("]") + 1
         if 0 <= start < end:
-            return json.loads(content[start:end])
+            parsed = json.loads(content[start:end])
+            return parsed if isinstance(parsed, list) else []
     except Exception as exc:
         logger.warning("Entity extraction failed: %s", exc)
     return []
+
+
+def _extract_and_save_entities(graph_module: ModuleType, project: str, new_pairs: list[tuple]) -> int:
+    """Trích xuất thực thể cho các chunk MỚI theo cửa sổ, gán thực thể vào chunk theo ranh
+    giới từ trong chính chunk đó. Trả về số chunk có thực thể."""
+    assert CHAT_MODEL is not None
+    # Timeout thật qua client_kwargs (xem make_chat_model).
+    llm = make_chat_model(CHAT_MODEL, temperature=0)
+    by_doc: dict[str, list[tuple]] = {}
+    for chunk, pid in new_pairs:
+        by_doc.setdefault(_doc_key(chunk), []).append((chunk, pid))
+    tagged = 0
+    for pairs in by_doc.values():
+        pairs.sort(key=lambda p: int(p[0].metadata.get("chunk_index", 0) or 0))
+        for window in _entity_windows(pairs):
+            window_text = "\n\n".join(c.page_content for c, _ in window)
+            entities = _clean_entities(_extract_entities_for_document(window_text, llm))
+            if not entities:
+                continue
+            for chunk, pid in window:
+                matched = entities_in_text(entities, chunk.page_content)
+                if matched:
+                    graph_module.save_entities(pid, matched, project)
+                    tagged += 1
+    return tagged
+
+
+def _doc_key(chunk: Document) -> str:
+    """Khóa tài liệu: relative_path (hai file cùng tên ở hai thư mục không bị gộp)."""
+    return str(chunk.metadata.get("relative_path") or chunk.metadata.get("source_file") or "unknown")
 
 
 # Timeout (giây) httpx cho MỌI lần gọi Ollama /api/embed của rag-api: embed câu hỏi
@@ -490,21 +859,32 @@ def _extract_entities_for_document(doc_text: str, llm: ChatOllama) -> list[dict]
 _EMBED_HTTP_TIMEOUT: float = float(os.environ.get("RAG_TIMEOUT", "600"))
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    """A1 — đường embed DUY NHẤT, dùng chung cho ingest (đồng bộ) và /ask.
+def format_query_for_embedding(question: str) -> str:
+    """M1 — câu hỏi theo định dạng instruction của Qwen3-Embedding (tắt khi instruction rỗng)."""
+    if not EMBED_QUERY_INSTRUCTION:
+        return question
+    return f"Instruct: {EMBED_QUERY_INSTRUCTION}\nQuery: {question}"
+
+
+def embed_texts(texts: list[str], is_query: bool = False) -> list[list[float]]:
+    """A1 — đường embed DUY NHẤT, dùng chung cho ingest (đồng bộ) và /ask, /retrieve.
 
     Gọi thẳng Ollama /api/embed với CÙNG contract như batch ingest
-    ({"model": EMBEDDING_MODEL, "input": [...]}) → vector câu hỏi và vector tài liệu
-    luôn được sinh theo đúng một cách, tránh lệch recall do trước đây /ask dùng
-    LangChain OllamaEmbeddings.embed_query còn ingest dùng raw httpx /api/embed.
+    ({"model": EMBEDDING_MODEL, "input": [...]}). *is_query*=True → mỗi text được bọc
+    instruction (format_query_for_embedding); tài liệu (False) embed nguyên văn.
     """
+    inputs = [format_query_for_embedding(t) for t in texts] if is_query else list(texts)
+    started = time.perf_counter()
     with httpx.Client(timeout=_EMBED_HTTP_TIMEOUT) as client:
         resp = client.post(
             f"{OLLAMA_BASE_URL}/api/embed",
-            json={"model": EMBEDDING_MODEL, "input": texts},
+            json={"model": EMBEDDING_MODEL, "input": inputs},
         )
         resp.raise_for_status()
-        return resp.json()["embeddings"]
+        embeddings = resp.json()["embeddings"]
+    rag_metrics.EMBED_LATENCY.labels(kind="query" if is_query else "document").observe(
+        time.perf_counter() - started)
+    return embeddings
 
 
 # R2: số lần THỬ (gồm lần đầu) khi embed một batch lúc ingest (OOM/transient HTTP).
@@ -513,19 +893,58 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 _INGEST_EMBED_RETRIES: int = max(1, int(os.environ.get("INGEST_EMBED_RETRIES", "3")))
 
 
-def collection_vector_size(client: QdrantClient, collection_name: str) -> int | None:
-    """A2 — trả về số chiều vector của collection (None nếu không đọc được).
+# ── Collection Qdrant: định dạng hybrid, alias blue/green, payload index (M2/M5/M6) ──
 
-    Dùng chung cho app.py (phát hiện sớm việc đổi EMBEDDING_MODEL lệch dimension → báo
-    lỗi rõ ràng yêu cầu /reset-ingest, thay vì để Qdrant ném lỗi khó hiểu giữa chừng truy
-    vấn) và cho ingest (biết vector size của collection có sẵn mà KHÔNG phải gọi embed).
+DENSE_VECTOR_NAME = "dense"
+SPARSE_VECTOR_NAME = "sparse"
+# M6: payload index keyword cho các trường dùng để lọc (module) / thống kê.
+PAYLOAD_INDEX_FIELDS: tuple[str, ...] = ("module", "project", "doc_type")
+
+
+def physical_collection_name(collection_name: str) -> str:
+    """Tên collection VẬT LÝ cho blue/green: `{collection}__v{unix_ms}`; alias = `{collection}`."""
+    return f"{collection_name}__v{time.time_ns() // 1_000_000}"
+
+
+def _is_physical_of(collection_name: str, candidate: str) -> bool:
+    return re.fullmatch(re.escape(collection_name) + r"__v\d+", candidate) is not None
+
+
+def _alias_map(client: QdrantClient) -> dict[str, str]:
+    """{alias: collection vật lý}. Raise nếu Qdrant lỗi (KHÔNG nuốt lỗi: point_alias cần biết
+    chắc tên là alias hay collection thật trước khi xóa)."""
+    return {a.alias_name: a.collection_name for a in client.get_aliases().aliases}
+
+
+def alias_target(client: QdrantClient, name: str) -> str | None:
+    """Collection vật lý mà alias *name* trỏ tới (None nếu không phải alias / lỗi)."""
+    try:
+        return _alias_map(client).get(name)
+    except Exception as exc:
+        logger.debug("Không đọc được alias Qdrant: %s", exc)
+        return None
+
+
+def index_exists(client: QdrantClient, name: str) -> bool:
+    """True nếu *name* là collection thật hoặc alias đang trỏ tới một collection."""
+    if client.collection_exists(name):
+        return True
+    return alias_target(client, name) is not None
+
+
+def collection_vector_size(client: QdrantClient, collection_name: str) -> int | None:
+    """A2 — trả về số chiều vector DENSE của collection (None nếu không đọc được).
+
+    Hỗ trợ cả collection cũ (một vector không tên) lẫn collection hybrid (named vector
+    "dense"). Dùng chung cho app.py (phát hiện EMBEDDING_MODEL đổi số chiều → yêu cầu
+    /reset-ingest) và ingest (biết vector size mà KHÔNG phải gọi embed).
     """
     try:
         params: Any = client.get_collection(collection_name).config.params.vectors
         if hasattr(params, "size"):
             return int(params.size)
         if isinstance(params, dict) and params:
-            first = next(iter(params.values()))
+            first = params.get(DENSE_VECTOR_NAME) or next(iter(params.values()))
             size = getattr(first, "size", None)
             return int(size) if size else None
     except Exception as exc:
@@ -533,20 +952,122 @@ def collection_vector_size(client: QdrantClient, collection_name: str) -> int | 
     return None
 
 
+def collection_is_hybrid(client: QdrantClient, collection_name: str) -> bool:
+    """True nếu collection có named dense "dense" + sparse "sparse" (định dạng M2)."""
+    try:
+        params: Any = client.get_collection(collection_name).config.params
+    except Exception as exc:
+        logger.debug("Không đọc được config của %s: %s", collection_name, exc)
+        return False
+    vectors = params.vectors
+    sparse = params.sparse_vectors or {}
+    return isinstance(vectors, dict) and DENSE_VECTOR_NAME in vectors and SPARSE_VECTOR_NAME in sparse
+
+
+def ensure_payload_indexes(client: QdrantClient, collection_name: str) -> None:
+    """M6 — tạo payload index keyword cho PAYLOAD_INDEX_FIELDS (idempotent, lỗi không chặn)."""
+    try:
+        existing = set((client.get_collection(collection_name).payload_schema or {}).keys())
+    except Exception:
+        existing = set()
+    for field in PAYLOAD_INDEX_FIELDS:
+        if field in existing:
+            continue
+        try:
+            with warnings.catch_warnings():
+                # qdrant-client local mode (test) cảnh báo payload index không có tác dụng.
+                warnings.simplefilter("ignore")
+                client.create_payload_index(
+                    collection_name=collection_name,
+                    field_name=field,
+                    field_schema=PayloadSchemaType.KEYWORD,
+                    wait=True,
+                )
+        except Exception as exc:
+            logger.warning("Không tạo được payload index %s.%s: %s", collection_name, field, exc)
+
+
+def create_hybrid_collection(client: QdrantClient, collection_name: str, vector_size: int) -> None:
+    """Tạo collection định dạng hybrid: dense COSINE + sparse IDF + payload index."""
+    logger.info("Creating hybrid Qdrant collection '%s' (dense dim=%s + sparse IDF)",
+                collection_name, vector_size)
+    client.create_collection(
+        collection_name=collection_name,
+        vectors_config={DENSE_VECTOR_NAME: VectorParams(size=vector_size, distance=Distance.COSINE)},
+        sparse_vectors_config={SPARSE_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)},
+    )
+    ensure_payload_indexes(client, collection_name)
+
+
+def point_alias(client: QdrantClient, alias: str, physical: str) -> str | None:
+    """Trỏ alias *alias* sang collection *physical*. Trả về collection vật lý alias trỏ trước đó.
+
+    - alias đã tồn tại: xóa + tạo alias trong CÙNG một lệnh update_collection_aliases
+      (Qdrant áp dụng nguyên tử → truy vấn không bao giờ thấy alias trống).
+    - Có collection THẬT tên *alias* (tạo trước blue/green): xóa nó ngay trước khi tạo alias
+      (Qdrant không cho alias trùng tên collection) — cửa sổ trống chỉ giữa hai lệnh.
+    """
+    previous = _alias_map(client).get(alias)
+    operations: list[Any] = []
+    if previous is not None:
+        operations.append(DeleteAliasOperation(delete_alias=DeleteAlias(alias_name=alias)))
+    elif client.collection_exists(alias):
+        logger.warning("Migrate blue/green: xóa collection thật '%s' để thay bằng alias → '%s'",
+                       alias, physical)
+        client.delete_collection(alias)
+    operations.append(CreateAliasOperation(create_alias=CreateAlias(collection_name=physical, alias_name=alias)))
+    client.update_collection_aliases(change_aliases_operations=operations)
+    return previous
+
+
+def drop_index(client: QdrantClient, name: str) -> None:
+    """Xóa index *name*: alias + collection vật lý của nó, hoặc collection thật cùng tên."""
+    previous = alias_target(client, name)
+    if previous is not None:
+        client.update_collection_aliases(
+            change_aliases_operations=[DeleteAliasOperation(delete_alias=DeleteAlias(alias_name=name))])
+        client.delete_collection(previous)
+    elif client.collection_exists(name):
+        client.delete_collection(name)
+
+
+def _cleanup_orphan_physicals(client: QdrantClient, collection_name: str) -> None:
+    """Xóa collection vật lý `{collection}__v<ms>` mồ côi (reset trước đó bị kill giữa chừng).
+
+    Gọi dưới khóa project nên không đụng collection của một reset đang chạy. Bỏ qua tên
+    trùng collection của một project thật (project tên kiểu "crm__v123").
+    """
+    try:
+        current = _alias_map(client).get(collection_name)
+        names = [c.name for c in client.get_collections().collections]
+    except Exception as exc:
+        logger.debug("Bỏ qua dọn collection mồ côi: %s", exc)
+        return
+    real_projects = {get_collection_name(p) for p in get_projects()}
+    for name in names:
+        if name == current or name in real_projects or not _is_physical_of(collection_name, name):
+            continue
+        try:
+            logger.warning("Xóa collection blue/green mồ côi: %s", name)
+            client.delete_collection(name)
+        except Exception as exc:
+            logger.warning("Không xóa được collection mồ côi %s: %s", name, exc)
+
+
 class _CollectionGate:
     """Tạo collection Qdrant đúng một lần với số chiều của batch embed THẬT đầu tiên.
 
-    Thay cho lời gọi embed "health check" trước đây (mỗi project ingest embed thêm một
-    chuỗi giả chỉ để biết vector size): collection đã tồn tại → size đọc từ config
-    (collection_vector_size, không embed); chưa tồn tại → batch embed xong ĐẦU TIÊN tạo
-    collection ngay trước khi upsert. ensure() không có await bên trong nên các coroutine
-    batch chạy đồng thời không thể chen ngang giữa bước kiểm tra và bước tạo; batch đầu
-    lỗi thì batch thành công kế tiếp tạo collection.
+    Không còn embed "health check": collection đã tồn tại → size đọc từ config
+    (collection_vector_size); chưa tồn tại → batch embed xong ĐẦU TIÊN tạo collection ngay
+    trước khi upsert. ensure() không có await bên trong nên các coroutine batch chạy đồng
+    thời không thể chen ngang giữa bước kiểm tra và bước tạo; batch đầu lỗi thì batch thành
+    công kế tiếp tạo collection.
 
-    *drop_existing* (reset=True): collection cũ CHỈ bị xóa ở batch embed thành công đầu
-    tiên, ngay trước khi tạo lại theo số chiều mới. Trước đây embed "health check" lỗi
-    (Ollama down, EMBEDDING_MODEL mới chưa pull) làm /reset-ingest dừng TRƯỚC bước xóa;
-    nếu xóa ngay từ đầu thì mọi batch lỗi sẽ để lại project không còn index nào.
+    - Không-reset, chưa có index: tạo collection vật lý hybrid + alias `collection_name`.
+    - Không-reset, đã có index: ghi vào alias/collection hiện có theo ĐÚNG định dạng của
+      nó (*hybrid* False = collection cũ một vector không tên).
+    - reset (blue/green): ghi vào collection vật lý MỚI (`target`), tạo ở batch thành
+      công đầu tiên; _run_async_pipeline đổi alias khi mọi batch thành công.
     """
 
     def __init__(
@@ -555,42 +1076,49 @@ class _CollectionGate:
         collection_name: str,
         vector_size: int | None,
         *,
-        drop_existing: bool = False,
+        reset: bool = False,
+        hybrid: bool = True,
     ) -> None:
         self._client = client
-        self._collection_name = collection_name
-        self._vector_size = vector_size
-        self._drop_pending = drop_existing
-
-    @property
-    def drop_pending(self) -> bool:
-        """True nếu reset chưa xóa collection cũ (chưa batch embed nào thành công)."""
-        return self._drop_pending
-
-    def drop_if_pending(self) -> None:
-        """reset: xóa collection cũ (một lần) — số chiều cũ không còn ràng buộc batch sau."""
-        if not self._drop_pending:
-            return
-        if self._client.collection_exists(self._collection_name):
-            logger.warning("Deleting collection before reset: %s", self._collection_name)
-            self._client.delete_collection(self._collection_name)
-        # Chỉ hạ cờ SAU khi xóa xong: delete lỗi → batch này lỗi và batch thành công kế
-        # tiếp thử xóa lại, thay vì upsert lẫn vào collection cũ.
-        self._drop_pending = False
-        self._vector_size = None
+        self.alias = collection_name
+        self.reset = reset
+        self.hybrid = True if reset else hybrid
+        self._vector_size = None if reset else vector_size
+        # Collection vật lý do lần ingest này tạo (None nếu chưa tạo).
+        self.created: str | None = None
+        # Tên dùng để upsert: collection vật lý mới (reset) hoặc alias/tên hiện có.
+        self.target = physical_collection_name(collection_name) if reset else collection_name
 
     def ensure(self, dim: int) -> None:
-        self.drop_if_pending()
         if self._vector_size is None:
-            _ensure_collection(self._client, self._collection_name, vector_size=dim)
+            if self.reset:
+                create_hybrid_collection(self._client, self.target, dim)
+                self.created = self.target
+            elif not index_exists(self._client, self.alias):
+                physical = physical_collection_name(self.alias)
+                create_hybrid_collection(self._client, physical, dim)
+                self.created = physical
+                point_alias(self._client, self.alias, physical)
+                self.hybrid = True
             self._vector_size = dim
         elif dim != self._vector_size:
             # Lệch dimension → upsert chắc chắn hỏng; báo rõ nguyên nhân thay vì lỗi Qdrant mơ hồ.
             raise RuntimeError(
-                f"Collection '{self._collection_name}' có vector dim={self._vector_size} nhưng "
+                f"Collection '{self.alias}' có vector dim={self._vector_size} nhưng "
                 f"EMBEDDING_MODEL hiện tại sinh dim={dim} → EMBEDDING_MODEL đã thay đổi. "
                 "Chạy POST /reset-ingest để dựng lại index."
             )
+
+
+def _point_vector(gate: _CollectionGate, text: str, dense: list[float]) -> Any:
+    """Vector của point theo định dạng collection: hybrid (dense + sparse) hoặc cũ (list)."""
+    if not gate.hybrid:
+        return dense
+    indices, values = document_sparse(text)
+    return {
+        DENSE_VECTOR_NAME: dense,
+        SPARSE_VECTOR_NAME: SparseVector(indices=indices, values=values),
+    }
 
 
 async def _embed_and_upsert_batch_async(
@@ -605,17 +1133,19 @@ async def _embed_and_upsert_batch_async(
     gate: _CollectionGate,
 ) -> list[tuple]:
     """
-    Embed một batch qua Ollama /api/embed rồi upsert vào Qdrant.
+    Embed một batch qua Ollama /api/embed rồi upsert vào Qdrant (gate.target).
     Semaphore giới hạn số batch chạy đồng thời = INGEST_EMBED_WORKERS.
     *gate* bảo đảm collection tồn tại (tạo theo số chiều vector thật) trước khi upsert.
+    Văn bản embed = breadcrumb + chunk (embed_text_for); payload giữ chunk nguyên văn.
     """
     async with sem:
-        texts = [c.page_content for c in chunk_batch]
+        texts = [embed_text_for(c) for c in chunk_batch]
         logger.info("Embed %s/%s: %s chunks...", batch_no, total_batches, len(texts))
         # R2: retry embed lúc ingest (trước đây chỉ query path của /ask mới retry OOM).
         vectors = None
         for _attempt in range(1, _INGEST_EMBED_RETRIES + 1):
             try:
+                started = time.perf_counter()
                 resp = await http_client.post(
                     f"{OLLAMA_BASE_URL}/api/embed",
                     json={"model": EMBEDDING_MODEL, "input": texts},
@@ -629,6 +1159,7 @@ async def _embed_and_upsert_batch_async(
                     raise ValueError(
                         f"Ollama /api/embed trả {len(embeddings)} vector cho {len(texts)} chunk"
                     )
+                rag_metrics.EMBED_LATENCY.labels(kind="ingest").observe(time.perf_counter() - started)
                 vectors = embeddings
                 break
             except Exception as exc:
@@ -648,7 +1179,7 @@ async def _embed_and_upsert_batch_async(
         points = [
             PointStruct(
                 id=make_point_id(chunk),
-                vector=vector,
+                vector=_point_vector(gate, text, vector),
                 payload={
                     **chunk.metadata,
                     "page_content": chunk.page_content,
@@ -668,10 +1199,10 @@ async def _embed_and_upsert_batch_async(
                     "created_at": _now,
                 },
             )
-            for chunk, vector in zip(chunk_batch, vectors)
+            for chunk, text, vector in zip(chunk_batch, texts, vectors)
         ]
 
-        await qdrant.upsert(collection_name=collection_name, points=points, wait=True)
+        await qdrant.upsert(collection_name=gate.target, points=points, wait=True)
         logger.info("Upsert done %s/%s | %s chunks", batch_no, total_batches, len(points))
         return [(c, str(p.id)) for c, p in zip(chunk_batch, points)]
 
@@ -746,12 +1277,13 @@ class _PipelineResult:
     stale_ids: list[str] | None
     failed_batches: int = 0
     batch_error: str | None = None
-    # reset=True và collection cũ ĐÃ bị xóa/dựng lại (có batch EMBED thành công, hoặc project
-    # không còn chunk nào) → graph Neo4j cũng xóa/dựng lại cho khớp. False khi không batch
-    # embed nào thành công → index cũ được giữ → graph giữ nguyên. Lưu ý: gate xóa collection
-    # ngay khi embed xong, TRƯỚC upsert — embed được nhưng mọi upsert lỗi thì reset_applied
-    # vẫn True và cả hai store đều trống (failed_batches == tổng batch, points_count 0).
+    # reset=True và index ĐÃ được thay (blue/green: mọi batch thành công → alias trỏ sang
+    # collection mới; hoặc project không còn chunk nào → index bị xóa) → graph Neo4j cũng
+    # xóa/dựng lại cho khớp. False khi reset bị hủy (có batch lỗi) → index + graph cũ giữ
+    # nguyên và chunk "upserted" (đã vào collection mới bị xóa) KHÔNG còn trong Qdrant.
     reset_applied: bool = False
+    # Định dạng index sau ingest: True = hybrid (dense + sparse), False = cũ (dense không tên).
+    hybrid: bool = True
 
 
 async def _run_async_pipeline(
@@ -763,33 +1295,39 @@ async def _run_async_pipeline(
     """
     Async embed + upsert pipeline: INGEST_EMBED_WORKERS batch chạy đồng thời.
 
-    Cách hoạt động:
       • Ingest không-reset: tra các point_id hiện tại đã có trong collection
         (_existing_point_ids) → chỉ embed + upsert chunk có ID mới; chunk không đổi
         được bỏ qua. Không có chunk mới → không tạo HTTP client, không gọi Ollama.
-      • reset=True: embed + upsert toàn bộ như trước; collection cũ bị xóa ở batch embed
-        thành công đầu tiên (_CollectionGate) → Ollama down/model chưa pull thì mọi batch
-        lỗi và index cũ được GIỮ NGUYÊN (failed_batches/batch_error trong response).
+        Ghi đúng định dạng của index hiện có (hybrid hoặc cũ); đảm bảo payload index (M6).
+      • reset=True (blue/green, M5): embed toàn bộ vào collection vật lý MỚI; chỉ khi MỌI
+        batch thành công mới trỏ alias sang nó rồi xóa collection cũ. Có batch lỗi → xóa
+        collection mới, index cũ GIỮ NGUYÊN (reset_applied=False).
       • Không còn embed "health check": vector size đọc từ config collection có sẵn,
         hoặc lấy từ batch embed thật đầu tiên khi phải tạo collection (_CollectionGate).
-      • asyncio.gather gửi tất cả batch cùng lúc.
-      • Semaphore giới hạn Ollama request đồng thời = INGEST_EMBED_WORKERS.
-      • Embed và upsert của mỗi batch chạy nối tiếp trong cùng coroutine,
-        nhưng nhiều batch chạy song song → GPU và Qdrant luôn bận.
-      • Tăng INGEST_EMBED_WORKERS = OLLAMA_NUM_PARALLEL để khai thác tối đa.
+      • asyncio.gather gửi tất cả batch; Semaphore giới hạn = INGEST_EMBED_WORKERS.
     """
     pairs = [(chunk, make_point_id(chunk)) for chunk in chunks]
     all_ids = [pid for _, pid in pairs]
 
     sync_client = QdrantClient(url=QDRANT_URL)
 
-    # reset=True: KHÔNG xóa collection ở đây (gate xóa khi có batch embed thành công) và
-    # KHÔNG đọc vector size / ID cũ — collection sẽ dựng lại, thường chính vì
+    # reset=True: KHÔNG đọc vector size / ID cũ — index sẽ dựng lại, thường chính vì
     # EMBEDDING_MODEL đổi số chiều (đọc size cũ sẽ làm gate báo lệch dimension oan).
     vector_size: int | None = None
+    hybrid = True
     existing_ids: set[str] = set()
-    if not reset and sync_client.collection_exists(collection_name):
+    if reset:
+        _cleanup_orphan_physicals(sync_client, collection_name)
+    elif index_exists(sync_client, collection_name):
         vector_size = collection_vector_size(sync_client, collection_name)
+        hybrid = collection_is_hybrid(sync_client, collection_name)
+        if not hybrid:
+            logger.warning(
+                "Collection '%s' dùng định dạng CŨ (một vector dense không tên) → ingest tiếp "
+                "theo định dạng cũ, truy vấn chỉ-dense. Chạy POST /reset-ingest để bật hybrid.",
+                collection_name,
+            )
+        ensure_payload_indexes(sync_client, collection_name)
         existing_ids = _existing_point_ids(sync_client, collection_name, all_ids)
 
     new_chunks = [chunk for chunk, pid in pairs if pid not in existing_ids]
@@ -801,11 +1339,8 @@ async def _run_async_pipeline(
 
     results: list[list[tuple] | BaseException] = []
     total_batches = 0
-    gate = _CollectionGate(sync_client, collection_name, vector_size, drop_existing=reset)
-    if not new_chunks:
-        # reset mà project không có chunk nào → không có gì để embed: xóa ngay như trước.
-        gate.drop_if_pending()
-    else:
+    gate = _CollectionGate(sync_client, collection_name, vector_size, reset=reset, hybrid=hybrid)
+    if new_chunks:
         # read = RAG_TIMEOUT (trước đây hardcode 600 nên RAG_TIMEOUT không có tác dụng lúc ingest).
         timeout = httpx.Timeout(connect=10.0, read=_EMBED_HTTP_TIMEOUT, write=60.0, pool=10.0)
         async with httpx.AsyncClient(timeout=timeout) as http_client:
@@ -832,35 +1367,54 @@ async def _run_async_pipeline(
             finally:
                 await qdrant.close()
 
-    # R1: một batch lỗi KHÔNG làm hỏng cả project ingest. Bỏ qua batch lỗi và ghi
-    # log số batch thất bại; các batch thành công vẫn được upsert. count phản ánh
-    # đúng số point thực tế đã vào Qdrant (partial, thay vì mất sạch như asyncio.gather mặc định).
-    # BaseException (không chỉ Exception): gather(return_exceptions=True) trả cả
-    # CancelledError — trước đây nó lọt vào nhánh "thành công" và bị iterate.
+    # R1: một batch lỗi KHÔNG làm hỏng cả project ingest (không-reset): bỏ qua batch lỗi,
+    # các batch thành công vẫn được upsert. BaseException (không chỉ Exception): gather
+    # (return_exceptions=True) trả cả CancelledError.
     failed = [r for r in results if isinstance(r, BaseException)]
     if failed:
         logger.error(
-            "Ingest project=%s: %d/%d batch thất bại (đã bỏ qua, phần còn lại vẫn upsert). Lỗi đầu tiên: %s",
+            "Ingest project=%s: %d/%d batch thất bại. Lỗi đầu tiên: %s",
             project, len(failed), total_batches, failed[0],
         )
     upserted: list[tuple] = [
         pair for r in results if not isinstance(r, BaseException) for pair in r
     ]
-    if gate.drop_pending:
-        logger.warning(
-            "Reset project=%s: không batch embed nào thành công → GIỮ NGUYÊN collection cũ '%s'.",
-            project, collection_name,
-        )
+    rag_metrics.INGEST_BATCHES.labels(status="ok").inc(len(results) - len(failed))
+    rag_metrics.INGEST_BATCHES.labels(status="failed").inc(len(failed))
 
-    # Không còn embed "health check" tạo sẵn collection: nếu mọi batch lỗi (hoặc project
-    # không có chunk nào) thì collection có thể chưa tồn tại → không scroll/count trên nó.
-    collection_exists = sync_client.collection_exists(collection_name)
+    reset_applied = False
+    if reset:
+        if not new_chunks:
+            # Project không còn chunk nào → không có gì để dựng: xóa index cũ như trước.
+            drop_index(sync_client, collection_name)
+            reset_applied = True
+        elif not failed and gate.created is not None:
+            try:
+                previous = point_alias(sync_client, collection_name, gate.created)
+            except Exception:
+                _delete_quietly(sync_client, gate.created)
+                raise
+            if previous is not None and previous != gate.created:
+                _delete_quietly(sync_client, previous)
+            reset_applied = True
+            logger.info("Reset project=%s: alias '%s' → '%s' (blue/green).",
+                        project, collection_name, gate.created)
+        else:
+            if gate.created is not None:
+                _delete_quietly(sync_client, gate.created)
+            rag_metrics.INGEST_FAILURES.labels(project=project, kind="reset_aborted").inc()
+            logger.warning(
+                "Reset project=%s bị HỦY (%d/%d batch lỗi) → GIỮ NGUYÊN index cũ '%s'.",
+                project, len(failed), total_batches, collection_name,
+            )
+            upserted = []  # đã nằm trong collection mới vừa bị xóa
+
+    collection_exists = index_exists(sync_client, collection_name)
 
     # F11: upsert không bao giờ xóa point của chunk đã sửa/file đã xóa → dọn sau khi
     # upsert xong. Chỉ dọn khi MỌI batch thành công: nếu có batch lỗi, phiên bản mới
     # của chunk đó chưa vào Qdrant — giữ bản cũ còn hơn làm thủng index.
-    # Tập giữ lại = MỌI chunk hiện tại (mới + không đổi): chunk không đổi không được
-    # upsert lại ở lần này nên KHÔNG được dựng keep-set từ danh sách vừa upsert.
+    # Tập giữ lại = MỌI chunk hiện tại (mới + không đổi).
     stale_ids: list[str] | None = None
     if not reset:
         if failed:
@@ -888,8 +1442,16 @@ async def _run_async_pipeline(
         stale_ids=stale_ids,
         failed_batches=len(failed),
         batch_error=f"{type(failed[0]).__name__}: {failed[0]}" if failed else None,
-        reset_applied=reset and not gate.drop_pending,
+        reset_applied=reset_applied,
+        hybrid=collection_is_hybrid(sync_client, collection_name) if collection_exists else gate.hybrid,
     )
+
+
+def _delete_quietly(client: QdrantClient, collection_name: str) -> None:
+    try:
+        client.delete_collection(collection_name)
+    except Exception as exc:
+        logger.warning("Không xóa được collection %s (sẽ dọn ở lần reset sau): %s", collection_name, exc)
 
 
 # ── Helpers suy luận metadata chunk ──────────────────────────────────────────
@@ -979,30 +1541,6 @@ def _infer_chunk_type(content: str) -> str:
     return "paragraph"
 
 
-def _ensure_collection(client: QdrantClient, collection_name: str, vector_size: int) -> None:
-    """
-    Tạo Qdrant collection nếu chưa tồn tại.
-    Sử dụng COSINE similarity với kích thước vector được phát hiện tự động từ model embedding.
-    Idempotent: gọi nhiều lần không gây lỗi.
-    """
-    if client.collection_exists(collection_name):
-        return
-
-    logger.info(
-        "Creating Qdrant collection '%s' with vector size %s",
-        collection_name,
-        vector_size,
-    )
-
-    client.create_collection(
-        collection_name=collection_name,
-        vectors_config=VectorParams(
-            size=vector_size,
-            distance=Distance.COSINE,
-        ),
-    )
-
-
 def _plan_graph_writes(
     graph_module: ModuleType,
     project: str,
@@ -1020,7 +1558,7 @@ def _plan_graph_writes(
       GRAPH_ENABLED) hay graph dở dang do lần ingest trước lỗi → dựng bù đủ. Chỉ chunk
       thiếu được trích xuất thực thể; chunk đã có giữ nguyên node + MENTIONS.
     - save_project_graph chỉ nối NEXT_CHUNK giữa các pair được truyền vào (nhóm theo
-      source_file) → với file có chunk thiếu, ghi lại CẢ chunk không đổi của file đó
+      tài liệu) → với file có chunk thiếu, ghi lại CẢ chunk không đổi của file đó
       (MERGE idempotent) để chuỗi NEXT_CHUNK không đứt quanh chunk mới. File không có
       chunk thiếu không được ghi lại.
     """
@@ -1028,17 +1566,55 @@ def _plan_graph_writes(
         return pairs, pairs
     existing = graph_module.existing_chunk_ids(project, [pid for _, pid in pairs])
     missing = [(chunk, pid) for chunk, pid in pairs if pid not in existing]
-    touched = {chunk.metadata.get("source_file", "unknown") for chunk, _ in missing}
+    touched = {_doc_key(chunk) for chunk, _ in missing}
     to_write = [
         (chunk, pid) for chunk, pid in pairs
-        if chunk.metadata.get("source_file", "unknown") in touched
+        if _doc_key(chunk) in touched
     ]
     return to_write, missing
+
+
+# ── Khóa theo project (M5) ────────────────────────────────────────────────────────
+
+class ProjectBusyError(RuntimeError):
+    """Project đang được ingest bởi một request/job khác — API trả HTTP 409."""
+
+
+_PROJECT_LOCKS: dict[str, threading.Lock] = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+
+def _project_lock(project: str) -> threading.Lock:
+    with _PROJECT_LOCKS_GUARD:
+        return _PROJECT_LOCKS.setdefault(project, threading.Lock())
+
+
+def is_project_busy(project: str) -> bool:
+    """True nếu project đang được ingest (dùng để trả 409 sớm trước khi xếp job nền)."""
+    return _project_lock(project).locked()
 
 
 def _ingest_project(project: str, reset: bool = False) -> dict:
     # F6: kiểm tra tên project TRƯỚC mọi thao tác filesystem/Qdrant/Neo4j.
     project_dir = str(project_dir_for(project))
+    lock = _project_lock(project)
+    # Không chờ: ingest thứ hai của cùng project chen vào giữa (đặc biệt reset blue/green
+    # + dọn point cũ) sẽ làm hỏng index → báo bận để client thử lại sau.
+    if not lock.acquire(blocking=False):
+        raise ProjectBusyError(
+            f"Project '{project}' đang được ingest bởi một request khác — thử lại sau khi xong "
+            "(xem GET /ingest/jobs/{job_id} nếu đã chạy nền)."
+        )
+    try:
+        return _ingest_project_locked(project, project_dir, reset)
+    except Exception:
+        rag_metrics.INGEST_FAILURES.labels(project=project, kind="error").inc()
+        raise
+    finally:
+        lock.release()
+
+
+def _ingest_project_locked(project: str, project_dir: str, reset: bool) -> dict:
     collection_name = get_collection_name(project)
 
     logger.info("Ingesting project '%s' → collection '%s'",
@@ -1058,6 +1634,10 @@ def _ingest_project(project: str, reset: bool = False) -> dict:
         }
 
     chunks = split_documents(docs)
+    for chunk in chunks:
+        # Module cho Chunk node Neo4j (graph enrichment lọc theo module); payload Qdrant
+        # vẫn tính module riêng như trước nên giá trị luôn khớp.
+        chunk.metadata["module"] = _infer_module(chunk.metadata.get("relative_path", ""), project)
 
     # Async pipeline: embed + upsert INGEST_EMBED_WORKERS batch đồng thời (chỉ chunk mới
     # khi không-reset).
@@ -1068,13 +1648,14 @@ def _ingest_project(project: str, reset: bool = False) -> dict:
         "Project '%s' done. Points: %s | upserted: %s | không đổi: %s",
         project, result.points_count, len(result.upserted), len(result.unchanged),
     )
+    rag_metrics.INGEST_CHUNKS.labels(project=project, result="upserted").inc(len(result.upserted))
+    rag_metrics.INGEST_CHUNKS.labels(project=project, result="skipped_unchanged").inc(len(result.unchanged))
+    rag_metrics.INGEST_CHUNKS.labels(project=project, result="stale_removed").inc(len(result.stale_ids or []))
 
     # ── Tích hợp Neo4j graph ──────────────────────────────────────────────────
     graph_chunks_saved = 0
     if GRAPH_ENABLED and _graph_module is not None:
-        # reset: xóa graph cũ SAU pipeline và chỉ khi Qdrant thật sự đã dựng lại — trước đây
-        # graph bị xóa trước khi embed, nên reset lỗi (Ollama down, model chưa pull) để lại
-        # Neo4j trống trong khi Qdrant vẫn giữ index cũ.
+        # reset: xóa graph cũ SAU pipeline và chỉ khi Qdrant thật sự đã dựng lại.
         if reset and result.reset_applied:
             try:
                 _graph_module.delete_project_graph(project)
@@ -1082,55 +1663,36 @@ def _ingest_project(project: str, reset: bool = False) -> dict:
                 logger.warning("Graph delete failed (non-fatal): %s", exc)
         elif reset:
             logger.warning(
-                "Reset project=%s: không batch embed nào thành công → giữ nguyên graph Neo4j.",
-                project,
+                "Reset project=%s bị hủy → giữ nguyên graph Neo4j.", project,
             )
-        try:
-            _graph_module.setup_schema()
-            # Chỉ chunk ĐANG có trong Qdrant (không đổi + vừa upsert thành công) mới được
-            # phản chiếu sang Neo4j — chunk của batch lỗi chưa có vector thì chưa ghi.
-            graph_pairs, new_graph_pairs = _plan_graph_writes(
-                _graph_module, project, result.unchanged + result.upserted, reset)
-            graph_chunks_saved = _graph_module.save_project_graph(
-                project, graph_pairs)
-            # F11: Qdrant vừa dọn point cũ → xóa Chunk/Document/Entity tương ứng
-            # trong Neo4j để graph enrichment không trả lại nội dung đã bị xóa.
-            # Tập giữ lại = MỌI chunk hiện tại (mới + không đổi) — nếu chỉ giữ chunk vừa
-            # ghi thì Chunk node của chunk không đổi sẽ bị xóa oan.
-            if result.stale_ids is not None:
-                _graph_module.delete_stale_chunks(project, result.all_ids)
+        if not reset or result.reset_applied:
+            try:
+                _graph_module.setup_schema()
+                # Chỉ chunk ĐANG có trong Qdrant (không đổi + vừa upsert thành công) mới được
+                # phản chiếu sang Neo4j — chunk của batch lỗi chưa có vector thì chưa ghi.
+                graph_pairs, new_graph_pairs = _plan_graph_writes(
+                    _graph_module, project, result.unchanged + result.upserted, reset)
+                graph_chunks_saved = _graph_module.save_project_graph(
+                    project, graph_pairs)
+                # F11: Qdrant vừa dọn point cũ → xóa Chunk/Document/Entity tương ứng.
+                # Tập giữ lại = MỌI chunk hiện tại (mới + không đổi).
+                if result.stale_ids is not None:
+                    _graph_module.delete_stale_chunks(project, result.all_ids)
 
-            if GRAPH_ENTITY_EXTRACTION and CHAT_MODEL and new_graph_pairs:
-                logger.info(
-                    "Entity extraction enabled for project '%s' (%d chunk mới)",
-                    project, len(new_graph_pairs))
-                # Timeout thật qua client_kwargs (xem make_chat_model) — trước đây không
-                # có timeout nên một lời gọi treo làm /ingest treo vô hạn.
-                llm = make_chat_model(CHAT_MODEL, temperature=0)
-                # Mỗi Document gọi LLM một lần (không phải mỗi Chunk) — nhanh hơn nhiều.
-                # Chỉ chunk mới: chunk không đổi giữ nguyên quan hệ MENTIONS đã có.
-                doc_pairs: dict[str, list[tuple]] = {}
-                for chunk, pid in new_graph_pairs:
-                    sf = chunk.metadata.get("source_file", "unknown")
-                    doc_pairs.setdefault(sf, []).append((chunk, pid))
-                for sf, pairs in doc_pairs.items():
-                    # Lấy tối đa 5 chunk đầu làm đại diện văn bản tài liệu
-                    doc_text = " ".join(c.page_content for c, _ in pairs[:5])
-                    entities = _extract_entities_for_document(doc_text, llm)
-                    for chunk, pid in pairs:
-                        chunk_entities = [
-                            e for e in entities
-                            if (e.get("name") or "").lower() in chunk.page_content.lower()
-                        ]
-                        if chunk_entities:
-                            _graph_module.save_entities(
-                                pid, chunk_entities, project)
-                logger.info(
-                    "Entity extraction complete for project '%s'", project)
-        except Exception as exc:
-            logger.warning("Graph integration failed (non-fatal): %s", exc)
+                if GRAPH_ENTITY_EXTRACTION and CHAT_MODEL and new_graph_pairs:
+                    logger.info(
+                        "Entity extraction enabled for project '%s' (%d chunk mới)",
+                        project, len(new_graph_pairs))
+                    # M4: cửa sổ ~6000 ký tự phủ TOÀN BỘ tài liệu, gán thực thể theo ranh
+                    # giới từ. Chỉ chunk mới: chunk không đổi giữ nguyên MENTIONS đã có.
+                    tagged = _extract_and_save_entities(_graph_module, project, new_graph_pairs)
+                    logger.info(
+                        "Entity extraction complete for project '%s' (%d chunk có thực thể)",
+                        project, tagged)
+            except Exception as exc:
+                logger.warning("Graph integration failed (non-fatal): %s", exc)
 
-    return {
+    out: dict[str, Any] = {
         "project": project,
         "collection": collection_name,
         "status": "ok",
@@ -1140,8 +1702,7 @@ def _ingest_project(project: str, reset: bool = False) -> dict:
         "upserted": len(result.upserted),
         # Số chunk đã có sẵn trong Qdrant (cùng point_id) → bỏ qua, không embed lại.
         "skipped_unchanged": len(result.unchanged),
-        # R1: số batch embed/upsert lỗi (đã bỏ qua) + lỗi đầu tiên để thấy ngay nguyên
-        # nhân (Ollama down, lệch dimension...) mà không cần đọc log.
+        # R1: số batch embed/upsert lỗi + lỗi đầu tiên để thấy ngay nguyên nhân.
         "failed_batches": result.failed_batches,
         "batch_error": result.batch_error,
         "points_count": result.points_count,
@@ -1150,14 +1711,24 @@ def _ingest_project(project: str, reset: bool = False) -> dict:
         "stale_removed": len(result.stale_ids or []),
         "idempotent": True,
         "reset": reset,
+        # M2: "hybrid" (dense + sparse) | "legacy" (dense không tên — cần /reset-ingest).
+        "index_format": "hybrid" if result.hybrid else "legacy",
     }
+    if reset:
+        # M5: False = reset bị hủy (có batch lỗi) → index cũ giữ nguyên.
+        out["reset_applied"] = result.reset_applied
+        if not result.reset_applied:
+            out["message"] = "Reset bị hủy vì có batch lỗi — index cũ được giữ nguyên (xem batch_error)."
+    return out
 
 
 def ingest(project: str | None = None, reset: bool = False) -> dict:
     """
     Ingest tài liệu vào Qdrant.
-    - project=None  → ingest TẤT CẢ thư mục project con trong RAW_DATA_DIR.
-    - project="foo" → chỉ ingest data/raw/foo/ vào collection yan_raw_docs__foo.
+    - project=None  → ingest TẤT CẢ thư mục project con trong RAW_DATA_DIR (project đang
+      bận được bỏ qua với status "busy").
+    - project="foo" → chỉ ingest data/raw/foo/ vào collection yan_raw_docs__foo
+      (raise ProjectBusyError nếu foo đang được ingest).
     """
     if project is not None:
         return _ingest_project(project, reset=reset)
@@ -1177,11 +1748,15 @@ def ingest(project: str | None = None, reset: bool = False) -> dict:
 
     results: dict = {}
     for proj in projects:
-        results[proj] = _ingest_project(proj, reset=reset)
+        try:
+            results[proj] = _ingest_project(proj, reset=reset)
+        except ProjectBusyError as exc:
+            results[proj] = {"project": proj, "status": "busy", "message": str(exc)}
 
     return {
         "status": "ok",
-        "projects_ingested": list(results.keys()),
+        "projects_ingested": [p for p, r in results.items() if r.get("status") != "busy"],
+        "projects_busy": [p for p, r in results.items() if r.get("status") == "busy"],
         "total_documents": sum(r.get("documents", 0) for r in results.values()),
         "total_chunks": sum(r.get("chunks", 0) for r in results.values()),
         "total_upserted": sum(r.get("upserted", 0) for r in results.values()),

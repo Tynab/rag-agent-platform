@@ -124,6 +124,8 @@ services:
       # cấu hình). Biến rỗng thì entrypoint bỏ qua.
       NEO4J_PASSWORD: ""
       WATCHTOWER_HTTP_API_TOKEN: ""
+      RAG_API_TOKEN: ""
+      AGENT_API_TOKEN: ""
       # D5a: KHÔNG cài plugin (NEO4J_PLUGINS) — rag-api chỉ dùng Cypher thuần (MERGE /
       # MATCH / constraint), không gọi procedure apoc.*. Bỏ APOC = không tải jar từ internet
       # mỗi lần tạo container (stack offline), start nhanh hơn, bớt bề mặt tấn công.
@@ -166,7 +168,7 @@ services:
       start_period: 20s
     ports:
       - "127.0.0.1:8090:8090"
-    # NEO4J_PASSWORD đến từ .env.secrets (xem "Secrets (D1b)" ở đầu file).
+    # NEO4J_PASSWORD và RAG_API_TOKEN đến từ .env.secrets (xem "Secrets (D1b)" ở đầu file).
     env_file:
       - .env.secrets
     environment:
@@ -190,6 +192,20 @@ services:
       # Secret của service khác trong .env.secrets — không cho rag-api thấy.
       NEO4J_AUTH: ""
       WATCHTOWER_HTTP_API_TOKEN: ""
+      AGENT_API_TOKEN: ""
+      # Host header được chấp nhận (chống DNS rebinding). rag-api chỉ bind 127.0.0.1 và được
+      # gọi trong network yan bằng tên service "rag-api".
+      ALLOWED_HOSTS: ${RAG_ALLOWED_HOSTS:-localhost,127.0.0.1,rag-api}
+      # Truy hồi hybrid dense + sparse (RRF), reranker tùy chọn và ngưỡng điểm (README mục RAG).
+      EMBED_QUERY_INSTRUCTION: ${EMBED_QUERY_INSTRUCTION:-}
+      CHUNK_LENGTH_UNIT: ${CHUNK_LENGTH_UNIT:-chars}
+      RAG_CANDIDATE_POOL: ${RAG_CANDIDATE_POOL:-30}
+      RAG_SCORE_THRESHOLD: ${RAG_SCORE_THRESHOLD:-0}
+      RERANKER_URL: ${RERANKER_URL:-}
+      RERANKER_MODEL: ${RERANKER_MODEL:-}
+      RERANKER_API: ${RERANKER_API:-tei}
+      RERANKER_TIMEOUT: ${RERANKER_TIMEOUT:-15}
+      RERANK_SCORE_THRESHOLD: ${RERANK_SCORE_THRESHOLD:-}
       GRAPH_ENABLED: ${GRAPH_ENABLED}
       GRAPH_ENTITY_EXTRACTION: ${GRAPH_ENTITY_EXTRACTION}
       INGEST_EMBED_WORKERS: ${INGEST_EMBED_WORKERS:-1}
@@ -229,12 +245,31 @@ services:
       start_period: 20s
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8091:8091"
+    # AGENT_API_TOKEN (xác thực API của chính nó) và RAG_API_TOKEN (gửi kèm khi gọi rag-api)
+    # đến từ .env.secrets; secret Neo4j/watchtower bị ghi đè rỗng bên dưới.
+    env_file:
+      - .env.secrets
     environment:
+      NEO4J_PASSWORD: ""
+      NEO4J_AUTH: ""
+      WATCHTOWER_HTTP_API_TOKEN: ""
+      # Địa chỉ publish cổng host — agent-api TỪ CHỐI khởi động nếu khác loopback mà
+      # AGENT_API_TOKEN rỗng (API sẽ mở cho cả mạng LAN).
+      BIND_ADDR: ${BIND_ADDR:-127.0.0.1}
+      # Host header được chấp nhận. BIND_ADDR=0.0.0.0 và mở UI bằng IP/tên máy trong LAN thì
+      # thêm IP/tên đó vào AGENT_ALLOWED_HOSTS trong .env (vd. ...,192.168.1.20).
+      ALLOWED_HOSTS: ${AGENT_ALLOWED_HOSTS:-localhost,127.0.0.1,agent-api}
+      # Giới hạn body request (byte) và số workflow chờ trong hàng đợi (vượt → 413 / 429).
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-1048576}
+      WORKFLOW_MAX_QUEUE: ${WORKFLOW_MAX_QUEUE:-20}
       LOG_LEVEL: ${RAG_LOG_LEVEL}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
       RAG_API_URL: ${RAG_API_URL}
       RAG_TOP_K: ${RAG_TOP_K}
       RAG_TIMEOUT: ${RAG_TIMEOUT:-600}
+      # Timeout (giây) của mỗi lần gọi rag-api POST /retrieve — ngắn, vì /retrieve chỉ embed
+      # câu hỏi + tìm kiếm. RAG_TIMEOUT dài ở trên chỉ còn là fallback khi biến này rỗng.
+      RAG_RETRIEVE_TIMEOUT: ${RAG_RETRIEVE_TIMEOUT:-30}
       OLLAMA_REQUEST_TIMEOUT: ${OLLAMA_REQUEST_TIMEOUT:-1200}
       OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-32768}
       CODING_PLANNER_MODEL: ${CODING_PLANNER_MODEL}
@@ -257,8 +292,26 @@ services:
       MEMORY_DIR: /data/memory
       ARTIFACT_DIR: /data/artifacts
       MAX_FILES_PER_ROLE: ${MAX_FILES_PER_ROLE:-6}
-      # Ngân sách thời gian tổng của một workflow (giây). 0 = không giới hạn.
-      WORKFLOW_MAX_SECONDS: ${WORKFLOW_MAX_SECONDS:-0}
+      # Ngân sách thời gian tổng của một workflow (giây). Mặc định 7200 (2 giờ); 0 = không
+      # giới hạn. Được kiểm tra giữa các file và trước mỗi lần gọi LLM, không chỉ giữa các bước.
+      WORKFLOW_MAX_SECONDS: ${WORKFLOW_MAX_SECONDS:-7200}
+      # Khởi động lại container: chạy tiếp workflow đang dở (bỏ qua bước đã xong) thay vì
+      # đánh dấu failed; tối đa WORKFLOW_MAX_RESUME_ATTEMPTS lần để tránh vòng lặp crash.
+      WORKFLOW_RESUME_ON_RESTART: ${WORKFLOW_RESUME_ON_RESTART:-true}
+      WORKFLOW_MAX_RESUME_ATTEMPTS: ${WORKFLOW_MAX_RESUME_ATTEMPTS:-2}
+      # Xoay vòng log workflow_runs.jsonl theo kích thước.
+      WORKFLOW_RUNS_LOG_MAX_BYTES: ${WORKFLOW_RUNS_LOG_MAX_BYTES:-5242880}
+      WORKFLOW_RUNS_LOG_BACKUPS: ${WORKFLOW_RUNS_LOG_BACKUPS:-3}
+      # Retry gọi Ollama (backoff mũ + jitter) và circuit breaker: sau N lỗi hạ tầng liên
+      # tiếp workflow dừng với status failed thay vì chạy tiếp trên output lỗi.
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
+      LLM_RETRY_BASE_SECONDS: ${LLM_RETRY_BASE_SECONDS:-2}
+      LLM_CIRCUIT_BREAKER_THRESHOLD: ${LLM_CIRCUIT_BREAKER_THRESHOLD:-3}
+      # Ngân sách context (token ước lượng) cho từng file code và cho planner.
+      FILEGEN_CONTEXT_TOKENS: ${FILEGEN_CONTEXT_TOKENS:-3000}
+      FILEGEN_RAG_TOP_K: ${FILEGEN_RAG_TOP_K:-2}
+      PLANNER_CONTEXT_TOKENS: ${PLANNER_CONTEXT_TOKENS:-3500}
+      PLANNER_INPUT_TOKENS: ${PLANNER_INPUT_TOKENS:-600}
       # Số workflow chạy đồng thời. Giữ 1 vì Ollama phục vụ tuần tự (NUM_PARALLEL=1).
       WORKFLOW_CONCURRENCY: ${WORKFLOW_CONCURRENCY:-1}
       # SQLite lưu trạng thái workflow — nằm trong volume ./data/memory để sống sót restart.
@@ -361,6 +414,8 @@ services:
       # được env của mọi container — ghi đè rỗng chỉ để giữ quy tắc "mỗi service một secret".)
       NEO4J_PASSWORD: ""
       NEO4J_AUTH: ""
+      RAG_API_TOKEN: ""
+      AGENT_API_TOKEN: ""
     networks:
       - yan
     restart: unless-stopped

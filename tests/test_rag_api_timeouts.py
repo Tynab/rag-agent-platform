@@ -6,6 +6,7 @@ trong ChatOllama — `request_timeout=` bị langchain-ollama 0.3.x bỏ qua im 
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_rag_app():
+    # TestClient gửi Host "testserver" → phải nằm trong ALLOWED_HOSTS (TrustedHostMiddleware)
+    # TRƯỚC khi app.py được nạp (đọc env lúc import). Module được cache trong sys.modules nên
+    # mọi file test nạp rag-api/app.py đều đặt cùng giá trị.
+    os.environ.setdefault("ALLOWED_HOSTS", "localhost,127.0.0.1,rag-api,testserver")
     name = "rag_api_app"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, ROOT / "rag-api" / "app.py")

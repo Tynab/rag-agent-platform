@@ -73,11 +73,16 @@ const calls = [];
 const LIBS = {
   marked: {
     ok: { setOptions(o) { calls.push(['setOptions', o]); },
-          use(o) { calls.push(['use', typeof o.walkTokens]); },
+          use(o) { calls.push(['use', typeof o.walkTokens, typeof (o.renderer && o.renderer.image)]); },
           parse(s) { if (s.includes('THROW')) throw new Error('boom'); return '<p>' + s + '</p>'; } },
     broken: {},
   },
-  DOMPurify: { ok: { sanitize(h, cfg) { calls.push(['sanitize', cfg]); return 'CLEAN:' + h; } } },
+  DOMPurify: {
+    ok: { sanitize(h, cfg) { calls.push(['sanitize', cfg]); return 'CLEAN:' + h; },
+          addHook(name, fn) { calls.push(['hook', name, typeof fn]); } },
+    // Bản DOMPurify lạ không có addHook → không chặn được tài nguyên ngoài → phải về text thô.
+    nohook: { sanitize(h) { calls.push(['sanitize']); return 'CLEAN:' + h; } },
+  },
   // hljs giả: biết đúng các grammar có trong vendor (common + grammar lẻ đã nạp), không có HCL.
   hljs: { ok: {
     getLanguage(n) {
@@ -297,7 +302,8 @@ def test_vendor_libs_present_render_sanitized_markdown():
     assert '<pre class="md-fallback">THROW &lt;i&gt;x&lt;/i&gt;</pre>' in thrown
     calls = out["calls"]
     assert ["setOptions", {"breaks": True, "gfm": True}] in calls
-    assert ["use", "function"] in calls
+    assert ["use", "function", "function"] in calls   # walkTokens + renderer.image (M15)
+    assert ["hook", "afterSanitizeAttributes", "function"] in calls
     assert ["sanitize", _FORBID] in calls
 
 
@@ -439,11 +445,40 @@ const fetchLog = [];
 const deferred = {};
 let confirmAnswer = true;
 function resp(r) {
+  const hdrs = r.headers || {};
   return { status: r.status, ok: r.status >= 200 && r.status < 300, statusText: r.statusText || '',
+    headers: { get(k) { const v = hdrs[String(k).toLowerCase()]; return v === undefined ? null : v; } },
+    blob: async () => 'BLOB:' + JSON.stringify(r.body),
     json: async () => { if (r.body === undefined) throw new SyntaxError('not json'); return JSON.parse(JSON.stringify(r.body)); } };
+}
+// L5: GET /workflow/{id}/status. Mỗi phần tử của input.responses là MỘT "trạng thái server":
+// /status lấy phần tử kế tiếp, trả bản bỏ step_outputs/artifacts kèm ETag (If-None-Match khớp
+// → 304); GET đầy đủ NGAY SAU một /status 200/404 trả lại đúng trạng thái đó (không lấy phần
+// tử mới). input.noStatus: agent-api cũ — /status luôn 404 {"detail":"Not Found"}.
+// input.auth: token server đòi (thiếu/sai → 401); input.session: sessionStorage ban đầu.
+let snapshot = null, snapshotFresh = false;
+const authLog = [], inmLog = [];
+function etagOf(body) {
+  let h = 0;
+  for (const ch of JSON.stringify(body)) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return '"' + (h >>> 0).toString(16) + '"';
+}
+function statusResp(r, opts) {
+  if (r.status === 200 && r.body) {
+    const body = { ...r.body };
+    delete body.step_outputs; delete body.artifacts;
+    const etag = etagOf(body);
+    if ((opts.headers || {})['If-None-Match'] === etag) return resp({ status: 304, headers: { etag } });
+    return resp({ status: 200, body, headers: { etag } });
+  }
+  return resp(r);
 }
 const ctx = {
   window: { location: { search: '', href: 'http://agent.test/ui', toString() { return this.href; } },
+            sessionStorage: input.noStorage ? undefined : {
+              store: { ...(input.session || {}) },
+              getItem(k) { return k in this.store ? this.store[k] : null; },
+              setItem(k, v) { this.store[k] = String(v); }, removeItem(k) { delete this.store[k]; } },
             history: { pushState(st, t, u) { pushes.push(String(u)); setLocation(String(u)); } },
             matchMedia: () => ({ matches: false }),
             addEventListener(type, fn) { winListeners[type] = fn; },
@@ -458,12 +493,31 @@ const ctx = {
   confirm() { return confirmAnswer; },
   async fetch(url, opts = {}) {
     fetchLog.push((opts.method || 'GET') + ' ' + url);
+    const auth = (opts.headers || {}).Authorization;
+    authLog.push(auth === undefined ? null : auth);
+    inmLog.push((opts.headers || {})['If-None-Match'] || null);
+    if (input.auth && auth !== 'Bearer ' + input.auth) {
+      return resp({ status: 401, body: { detail: 'Unauthorized' }, headers: { 'www-authenticate': 'Bearer' } });
+    }
+    if (url.endsWith('/status')) {
+      if (input.noStatus) { snapshotFresh = false; return resp({ status: 404, body: { detail: 'Not Found' } }); }
+      const r = queue.shift();
+      if (!r) throw new Error('kịch bản hết response cho ' + url);
+      if (r.network) throw new TypeError('Failed to fetch');
+      snapshot = r;
+      snapshotFresh = r.status === 200 || r.status === 404;
+      return statusResp(r, opts);
+    }
+    if (url.endsWith('?download=1')) return resp({ status: 200, body: 'FILE' });
     if (url.endsWith('/artifacts')) {
       if (artQueue.length) artLast = artQueue.shift();
       return resp({ status: 200, body: { artifacts: artLast } });
     }
     if (url === '/workflows') return resp({ status: 200, body: { workflows: input.workflows || [] } });
-    const r = url.endsWith('/cancel') ? input.cancel : queue.shift();
+    let r;
+    if (url.endsWith('/cancel')) r = input.cancel;
+    else if (snapshotFresh) { r = snapshot; snapshotFresh = false; }
+    else r = queue.shift();
     if (!r) throw new Error('kịch bản hết response cho ' + url);
     if (r.network) throw new TypeError('Failed to fetch');
     if (r.defer) {
@@ -562,6 +616,9 @@ function snap() {
   }
   logs.bodyChildren = document.body.children.length;
   logs.pendingTimers = timers.filter(t => !t.done && t.fn !== pollFn).map(t => t.ms);
+  logs.auth = authLog;
+  logs.inm = inmLog;
+  logs.session = ctx.window.sessionStorage ? ctx.window.sessionStorage.store : null;
   process.stdout.write(JSON.stringify({ out, fetchLog, logs }));
 })().catch(e => { console.error((e && e.stack) || e); process.exit(1); });
 """
@@ -697,8 +754,12 @@ def test_cancel_running_then_cancel_requested_then_cancelled():
     declined, requested_s, done_s = res["out"]
     assert declined["fetches"] == 1, "confirm bị từ chối vẫn gửi POST?"
     assert log.count("POST /workflow/wf-1/cancel") == 1
-    # Sau POST: poll lại NGAY (không chờ timer 2.5s) → thấy cancel_requested.
-    assert log[log.index("POST /workflow/wf-1/cancel") + 1] == "GET /workflow/wf-1"
+    # Sau POST: poll lại NGAY (không chờ timer 2.5s) → thấy cancel_requested. Tiến độ không đổi
+    # (chỉ cancel_requested) → /status là đủ, không tải lại bản đầy đủ.
+    after_post = log[log.index("POST /workflow/wf-1/cancel") + 1:]
+    assert after_post[:2] == ["GET /workflow/wf-1/status", "GET /workflow/wf-1/status"]
+    # Kết thúc (cancelled) = tiến độ đổi → tải bản đầy đủ đúng một lần.
+    assert after_post[2:] == ["GET /workflow/wf-1", "GET /workflow/wf-1/artifacts"]
     assert requested_s["label"] == "Cancelling…"
     assert requested_s["note"] == {"display": "", "text": "Đang hủy — sẽ dừng sau bước hiện tại"}
     assert requested_s["cancel"] == {"display": "", "disabled": True, "text": "Đang hủy…"}
@@ -733,7 +794,7 @@ def test_cancel_error_keeps_view_and_reenables_button(code, toast, kind):
     assert s["view"] == "block" and s["errBox"] == "none"
     assert s["cancel"] == {"display": "", "disabled": False, "text": "✕ Hủy workflow"}
     assert s["timers"] == [2500]
-    assert res["fetchLog"][-1] == "GET /workflow/wf-1"   # đã poll lại để lấy trạng thái thật
+    assert res["fetchLog"][-1] == "GET /workflow/wf-1/status"   # đã poll lại để lấy trạng thái thật
 
 
 def test_poll_backoff_sequence():
@@ -962,16 +1023,22 @@ def test_copy_id_falls_back_to_exec_command_and_always_gives_feedback(env, via, 
 def test_tab_body_rerenders_on_same_length_output_and_changed_artifact_files():
     done = ROLES[:7]   # … fe → tab tự chọn là fe
     r1 = _rec("running", completed_steps=done, step_outputs={r: f"{r} out-1" for r in done})
-    r2 = _rec("running", completed_steps=done, step_outputs={r: f"{r} out-2" for r in done})
+    # Regen sinh lại output (cùng độ dài) mà tiến độ không đổi: /status chỉ đổi ETag (ở đây: một
+    # field metric) → chưa tải bản đầy đủ ngay; mở tab bước → tải bản đầy đủ → render lại.
+    r2 = _rec("running", completed_steps=done, step_outputs={r: f"{r} out-2" for r in done},
+              step_metrics={"fe": {"regen": 1}})
     res = _run_sm(
-        [["track", "wf-1"], ["snap"], ["await", "loadArtifacts('wf-1')"], ["snap"], ["tick"], ["snap"]],
-        [_ok(r1), _ok(r2)],
+        [["track", "wf-1"], ["snap"], ["await", "loadArtifacts('wf-1')"], ["snap"], ["tick"], ["tick"], ["snap"],
+         ["tab", "fe"], ["flush"], ["snap"]],
+        [_ok(r1), _ok(r1), _ok(r2)],
         artifacts=[{"fe": [{"filename": "src/a.ts", "size": 10}]},
                    {"fe": [{"filename": "src/a.ts", "size": 2048}]}],
     )
-    first, resized, regen = (o for o in res["out"] if isinstance(o, dict))
+    first, resized, polled, regen = (o for o in res["out"] if isinstance(o, dict))
     assert "out-1" in first["body"] and "10 B" in first["body"]
     assert "2.0 KB" in resized["body"], "cùng số file nhưng đổi kích thước → phải render lại"
+    assert "out-1" in polled["body"], "/status đổi ngoài tiến độ → không tải bản đầy đủ mỗi lượt poll"
+    assert res["fetchLog"].count("GET /workflow/wf-1") == 2, "mở tab → tải bản đầy đủ đúng một lần"
     assert "out-2" in regen["body"] and "out-1" not in regen["body"], "output cùng độ dài → phải render lại"
 
 
@@ -1251,7 +1318,11 @@ def test_file_tree_name_is_a_button_and_download_icon_has_a_label():
     # Tên file là <button> bên trong hàng: Enter/Space → click nổi lên onclick của hàng.
     assert '<button type="button" class="ft-name ft-open">a&quot;&lt;b&gt;.ts</button>' in row
     assert 'role="button"' not in html, "hàng chứa link ⬇ — không được tự làm role=button"
-    assert re.search(r'<a class="[^"]*ft-dl"[^>]*aria-label="Tải xuống a&quot;&lt;b&gt;.ts"', row, re.S)
+    # ⬇ là <button> gọi downloadArtifact (apiFetch mang header Authorization) — <a href> thường
+    # không gửi được token → 401 khi agent-api bật AGENT_API_TOKEN.
+    assert re.search(r'<button type="button" class="[^"]*ft-dl"[^>]*aria-label="Tải xuống a&quot;&lt;b&gt;.ts"'
+                     r'[^>]*onclick="event\.stopPropagation\(\); downloadArtifact\(', row, re.S)
+    assert "?download=1" not in html and "<a " not in row
 
 
 # Hàng file + nút ✕ giả trong tab-body / viewer (DOM giả: qsa/qs do test cấp, xem makeEl).

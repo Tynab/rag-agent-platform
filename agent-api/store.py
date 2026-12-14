@@ -45,7 +45,7 @@ import logging
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -173,13 +173,14 @@ class WorkflowStore:
             conn.execute(_UPSERT_SQL, row)
             conn.execute(_PRUNE_SQL, (self.max_records,))
 
-    def recover_interrupted(self, error: str = INTERRUPTED_ERROR) -> list[str]:
+    def recover_interrupted(self, error: str = INTERRUPTED_ERROR, keep: Collection[str] = ()) -> list[str]:
         """Chuyển mọi run pending/running sang failed (gọi MỘT lần lúc khởi động).
 
         Run còn pending/running trong DB lúc process mới khởi động chắc chắn thuộc process
         đã chết (hàng đợi + thread worker chỉ sống trong RAM) → không bao giờ hoàn tất.
         Bản ghi completed/failed/cancelled không bị đụng tới. ``error`` được đặt ĐÚNG bằng *error*
         (lỗi từng node trước đó vẫn còn trong failed_steps / output ``[LỖI ...]``).
+        *keep*: workflow_id được giữ nguyên (run sẽ được resume — M10).
         Trả về danh sách workflow_id đã chuyển trạng thái.
         """
         now = _utc_now_iso()
@@ -191,6 +192,8 @@ class WorkflowStore:
                 ACTIVE_STATUSES,
             ).fetchall()
             for workflow_id, data in rows:
+                if workflow_id in keep:
+                    continue
                 try:
                     record = json.loads(data)
                     if not isinstance(record, dict):
@@ -256,3 +259,37 @@ class WorkflowStore:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM workflows").fetchone()
         return int(row[0]) if row else 0
+
+    def count_by_status(self) -> dict[str, int]:
+        """Số bản ghi theo status (cho gauge Prometheus) — chỉ đọc cột tóm tắt có index."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT status, COUNT(*) FROM workflows GROUP BY status").fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    def list_active(self) -> list[dict[str, Any]]:
+        """Dict WorkflowRecord đầy đủ của mọi run pending/running, cũ nhất trước (resume, M10).
+
+        Bản ghi JSON hỏng bị bỏ qua (recover_interrupted sẽ chuyển chúng sang failed).
+        """
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT workflow_id, data FROM workflows WHERE status IN ({placeholders}) "
+                "ORDER BY created_at ASC, rowid ASC",
+                ACTIVE_STATUSES,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for workflow_id, data in rows:
+            try:
+                record = json.loads(data)
+            except Exception as exc:
+                logger.warning("Resume: bản ghi %s hỏng JSON (bỏ qua): %s", workflow_id, exc)
+                continue
+            if isinstance(record, dict):
+                out.append(record)
+        return out
+
+    def ping(self) -> None:
+        """Kiểm tra DB đọc được (readiness probe) — raise nếu lỗi."""
+        with self._connect() as conn:
+            conn.execute("SELECT 1 FROM workflows LIMIT 1").fetchall()

@@ -118,6 +118,9 @@ import os
 from dataclasses import dataclass, field
 from typing import Literal
 
+# L2: hợp đồng JSON (TL task board, Clarifier §10) — parse JSON trước, regex làm fallback.
+from prompts import CLARIFIER_REGEN_JSON_INSTRUCTION, TL_BOARD_JSON_INSTRUCTION
+
 # ── Hằng số Model — đọc từ biến môi trường tương ứng lúc import ──────────────
 # Nhóm agent phân tích nghiệp vụ: sử dụng model reasoning mạnh để phân tích
 # yêu cầu, thiết kế kiến trúc và lập kế hoạch dự án.
@@ -418,7 +421,7 @@ Structure your output with these sections:
 8. Sprint Allocation Plan (table: | Sprint | FE Focus | Mobile Focus | BE Focus | DBA Focus | Cross-team Milestones |; 2-week sprints)
 9. Definition of Done per Team (checklist: what FE/Mobile/BE/DBA must complete for a task to be Done: code review pass, unit tests, API contract validated, etc.)
 10. Engineering Risks & Mitigations (table: | Risk | Team | Probability: H/M/L | Impact: H/M/L | Mitigation | Owner |; flag any codegemma or small-model limitations if relevant)
-""",
+""" + TL_BOARD_JSON_INSTRUCTION,
     ),
 
     # ── Bước 7: FE Agent ─────────────────────────────────────────────────────────────
@@ -737,7 +740,7 @@ Output these sections:
 10. Recommended Re-generation List
     Table: | Priority | Agent Role | Reason for Re-generation | Sections to Regenerate |
     List ONLY the engineering agents whose unresolved gaps materially block downstream work. Critical-blocking first. Leave the table empty if nothing needs re-generation. (Planning agents — BA, PM, SA, TA, Designer, TL, Tester — are out of scope for re-generation.)
-""",
+""" + CLARIFIER_REGEN_JSON_INSTRUCTION,
     ),
 }
 

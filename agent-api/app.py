@@ -9,11 +9,27 @@ Mỗi bước là một AI agent độc lập với model, system prompt và dep
 Workflow chạy bất đồng bộ trong thread worker của hàng đợi FIFO (WORKFLOW_CONCURRENCY slot)
 và cập nhật trạng thái real-time.
 
+Bảo mật (agent_security.py)
+---------------------------
+Mọi route (trừ GET /health, GET /ui, /ui/ và /ui/static/*) yêu cầu header
+``Authorization: Bearer <AGENT_API_TOKEN>`` (401 + WWW-Authenticate: Bearer). Token rỗng →
+tắt xác thực (WARNING) và chỉ được phép khi BIND_ADDR rỗng/loopback. Host ngoài
+ALLOWED_HOSTS → 400; body > MAX_REQUEST_BYTES → 413; hàng đợi đầy → 429.
+
 Danh sách endpoint
 ------------------
 GET  /health
-    Trả về trạng thái hoạt động của service, URL Ollama, URL RAG và số lượng agent.
-    Dùng bởi Docker healthcheck và giám sát bên ngoài.
+    Liveness rẻ (không I/O): trạng thái service, URL Ollama, URL RAG và số lượng agent.
+    Dùng bởi Docker healthcheck và giám sát bên ngoài. Không cần token.
+
+GET  /health/ready
+    Readiness: Ollama /api/tags + SQLite (timeout ngắn); 503 khi chưa sẵn sàng.
+
+GET  /metrics
+    Prometheus text format (agent_metrics.py).
+
+GET  /workflow/{workflow_id}/status
+    Trạng thái NHẸ cho UI poll (không step_outputs) + ETag / If-None-Match → 304.
 
 GET  /agents
     Liệt kê cấu hình đầy đủ của 15 agent: step_id, name, model, depends_on.
@@ -27,7 +43,8 @@ GET  /ui/static/{path}
 POST /agent/{role}
     Chạy đồng bộ một agent đơn lẻ theo role chỉ định.
     Nhận AgentStepRequest (user_input, project, prev_outputs, tech_stack, rag_enabled, rag_top_k).
-    Trả về AgentStepResponse (role, name, model, output).
+    Trả về AgentStepResponse (role, name, model, output, ok, error, metrics). Chạy trong
+    slot của hàng đợi workflow (H6) — 429 khi đầy, 504 khi hết WORKFLOW_MAX_SECONDS.
     Hữu ích để test từng agent riêng lẻ hoặc ghép pipeline thủ công.
 
 POST /workflow/run
@@ -120,30 +137,47 @@ Bộ nhớ và giới hạn
   làm seed dữ liệu lịch sử (episodic memory).
 """
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
+import agent_metrics
+import agent_security
+import regen
 from agents import AGENTS, WORKFLOW_STEPS
 from artifacts import ARTIFACT_ROLES as _ARTIFACT_ROLES
 from artifacts import extract_and_save as _extract_artifacts
 from artifacts import list_artifacts as _list_artifacts
 from artifacts import read_artifact as _read_artifact
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+from resilience import (
+    CircuitOpenError,
+    RunContext,
+    WorkflowCancelled,
+    WorkflowDeadlineExceeded,
+    WorkflowInterrupted,
+    register_run,
+    unregister_run,
+    use_run,
+)
 from store import INTERRUPTED_ERROR, MAX_STORED_WORKFLOWS, WorkflowStore
 from workflow import (
     OLLAMA_BASE_URL,
@@ -181,12 +215,56 @@ logger = logging.getLogger("agent-api")
 _STATIC_DIR = Path(__file__).parent / "static"
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("%s=%r không phải số nguyên — dùng %d.", name, raw, default)
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+# ── Bảo mật (AUTH) — xem agent_security.py ──────────────────────────────────────
+# Bearer token bắt buộc cho mọi route trừ GET /health và UI tĩnh. Rỗng → tắt xác thực,
+# chỉ hợp lệ khi BIND_ADDR rỗng/loopback (ngược lại từ chối khởi động ngay lúc import).
+AGENT_API_TOKEN: str = os.environ.get("AGENT_API_TOKEN", "").strip()
+BIND_ADDR: str = os.environ.get("BIND_ADDR", "").strip()
+ALLOWED_HOSTS: list[str] = agent_security.parse_allowed_hosts(os.environ.get("ALLOWED_HOSTS"))
+# M12: giới hạn kích thước body request (byte); <= 0 = tắt.
+MAX_REQUEST_BYTES: int = _env_int("MAX_REQUEST_BYTES", 1024 * 1024)
+
+if not agent_security.check_startup_security(AGENT_API_TOKEN, BIND_ADDR):
+    logger.warning(
+        "AGENT_API_TOKEN trống — XÁC THỰC BỊ TẮT (chấp nhận vì BIND_ADDR=%r là loopback/rỗng). "
+        "Authentication is DISABLED.", BIND_ADDR,
+    )
+
+# ── Hàng đợi / giới hạn / resume ───────────────────────────────────────────────
+# M12: số run tối đa đang CHỜ trong hàng đợi (workflow + /agent); đầy → 429. 0 = không giới hạn.
+_WORKFLOW_MAX_QUEUE: int = _env_int("WORKFLOW_MAX_QUEUE", 20)
+# M10: run bị gián đoạn do restart được xếp hàng lại và chạy tiếp (bỏ qua bước đã xong).
+_RESUME_ON_RESTART: bool = _env_bool("WORKFLOW_RESUME_ON_RESTART", True)
+# Số lần resume tối đa của MỘT run (chống vòng lặp crash → restart → crash...).
+_MAX_RESUME_ATTEMPTS: int = _env_int("WORKFLOW_MAX_RESUME_ATTEMPTS", 2)
+RESUME_EXHAUSTED_ERROR = "Bị gián đoạn do agent-api khởi động lại — đã hết số lần tự chạy tiếp"
+# L5: xoay vòng file episodic workflow_runs.jsonl theo kích thước.
+_RUNS_LOG_MAX_BYTES: int = _env_int("WORKFLOW_RUNS_LOG_MAX_BYTES", 5 * 1024 * 1024)
+_RUNS_LOG_BACKUPS: int = _env_int("WORKFLOW_RUNS_LOG_BACKUPS", 3)
+
+
 def _validate_models_on_startup() -> None:
     """A4 — cảnh báo (KHÔNG chặn khởi động) nếu model per-role chưa được pull về Ollama.
 
     Best-effort: nếu Ollama chưa sẵn sàng (depends_on không gate health) thì bỏ qua.
-    Mục tiêu là phát hiện sớm model thiếu/sai tên thay vì để node fail giữa workflow —
-    bù lại sự bất nhất hiện tại (LOG_LEVEL fail-fast nhưng model thì im lặng fallback).
     """
     import requests  # local import — chỉ cần lúc startup
     try:
@@ -212,8 +290,6 @@ def _validate_models_on_startup() -> None:
 
 
 # ── Kho workflow bền vững (SQLite) ──────────────────────────────────────────────
-# Khởi tạo lười (lần dùng đầu hoặc trong lifespan) — import app.py không đụng tới disk.
-# Đường dẫn DB lấy từ env WORKFLOW_DB_PATH (mặc định /data/memory/workflows.sqlite3).
 
 _store: WorkflowStore | None = None
 _store_init_lock = threading.Lock()
@@ -232,18 +308,80 @@ def _get_store() -> WorkflowStore:
 
 
 def _init_store_and_recover() -> None:
-    """Mở SQLite store và đánh dấu failed mọi run bị bỏ dở bởi process trước (crash recovery).
+    """Mở SQLite store rồi xử lý run bị bỏ dở bởi process trước.
 
-    Fatal: không mở được DB thì raise để container restart với log rõ ràng — chạy tiếp
-    mà không lưu được trạng thái sẽ làm mất mọi kết quả workflow.
+    WORKFLOW_RESUME_ON_RESTART bật (mặc định, M10): run pending/running được xếp hàng lại
+    và chạy tiếp từ bước chưa xong (resume_attempts < WORKFLOW_MAX_RESUME_ATTEMPTS); quá số
+    lần → failed. Tắt: mọi run bị đánh dấu failed (INTERRUPTED_ERROR) như cũ.
+    Fatal: không mở được DB thì raise để container restart với log rõ ràng.
     """
-    _get_store().recover_interrupted(INTERRUPTED_ERROR)
+    store = _get_store()
+    if not _RESUME_ON_RESTART:
+        store.recover_interrupted(INTERRUPTED_ERROR)
+        return
+    resumable: list[WorkflowRecord] = []
+    for data in store.list_active():
+        try:
+            record = WorkflowRecord.model_validate(data)
+        except Exception as exc:
+            logger.warning("Resume: bản ghi %s không hợp lệ (%s) — để recovery đánh dấu failed.",
+                           data.get("workflow_id"), exc)
+            continue
+        if record.resume_attempts >= _MAX_RESUME_ATTEMPTS:
+            record.status = WorkflowStatus.failed
+            record.error = RESUME_EXHAUSTED_ERROR
+            record.current_step = None
+            record.completed_at = datetime.now(timezone.utc).isoformat()
+            _store_workflow(record)
+            agent_metrics.inc_workflow_finished("failed")
+            continue
+        resumable.append(record)
+    # Bản ghi hỏng (không parse được) vẫn bị đánh dấu failed; run resume được giữ nguyên.
+    store.recover_interrupted(INTERRUPTED_ERROR, keep={r.workflow_id for r in resumable})
+    queue = _get_run_queue()
+    for record in resumable:
+        record.resume_attempts += 1
+        record.status = WorkflowStatus.pending
+        record.cancel_requested = False
+        record.current_step = None
+        req = _request_from_record(record)
+        with queue.lock:
+            _store_workflow(record)
+            queue.submit(record.workflow_id, req, force=True)
+        logger.warning("Resume: workflow %s được xếp hàng chạy tiếp (lần %d/%d, đã xong %d bước).",
+                       record.workflow_id, record.resume_attempts, _MAX_RESUME_ATTEMPTS,
+                       len(record.completed_steps))
+
+
+def _request_from_record(record: "WorkflowRecord") -> "WorkflowRunRequest":
+    """Dựng lại WorkflowRunRequest từ record đã lưu (resume) — không qua validator độ dài."""
+    return WorkflowRunRequest.model_construct(
+        user_input=record.user_input,
+        project=record.project,
+        rag_enabled=record.rag_enabled,
+        rag_top_k=record.rag_top_k,
+        tech_stack=record.tech_stack,
+    )
+
+
+def _warn_unwritable_data_dirs() -> None:
+    """L8: container chạy bằng uid 10001 — bind-mount ./data/memory, ./data/artifacts mà thư
+    mục trên host thuộc root (Docker tự tạo) thì SQLite/artifact lỗi khó hiểu. Báo rõ cách sửa."""
+    for env_name, default in (("MEMORY_DIR", "/data/memory"), ("ARTIFACT_DIR", "/data/artifacts")):
+        path = os.environ.get(env_name, default)
+        if os.path.isdir(path) and not os.access(path, os.W_OK | os.X_OK):
+            logger.error(
+                "%s=%s không ghi được bởi uid=%s. Trên host chạy: "
+                "sudo chown -R 10001:10001 data/memory data/artifacts (README mục 6, Bước 2).",
+                env_name, path, os.getuid() if hasattr(os, "getuid") else "?",
+            )
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Startup: kiểm tra model Ollama (non-fatal) → init SQLite store → crash recovery."""
+    """Startup: kiểm tra model Ollama (non-fatal) → quyền ghi volume → init SQLite store → resume."""
     _validate_models_on_startup()
+    _warn_unwritable_data_dirs()
     _init_store_and_recover()
     yield
 
@@ -253,28 +391,64 @@ app = FastAPI(
     version="1.0.0",
     lifespan=_lifespan,
 )
+# Thứ tự (ngoài → trong): TrustedHost → Bearer auth → giới hạn body → app. Middleware đọc
+# cấu hình module-level MỖI request (test / vận hành đổi được lúc chạy).
+app.add_middleware(agent_security.BodySizeLimitMiddleware, max_bytes=lambda: MAX_REQUEST_BYTES)
+app.add_middleware(agent_security.BearerAuthMiddleware, token=lambda: AGENT_API_TOKEN)
+app.add_middleware(agent_security.TrustedHostMiddleware, allowed_hosts=lambda: ALLOWED_HOSTS)
 # File tĩnh của UI (static/vendor/<lib> → /ui/static/vendor/<lib>). /ui và /ui/ vẫn trả
-# workflow.html qua route riêng bên dưới.
+# workflow.html qua route riêng bên dưới. Không cần token (trang UI tự gửi Bearer).
 app.mount("/ui/static", StaticFiles(directory=_STATIC_DIR), name="ui-static")
 
 
-# ── Models Pydantic cho Request và Response của các endpoint ────────────────────────────────────────
+# ── Models Pydantic cho Request và Response (M12: giới hạn độ dài mọi field) ──────
+
+# Giới hạn kích thước request (M12). user_input vẫn bị _sanitize_input cắt còn 10.000 ký tự.
+_MAX_USER_INPUT = 20_000
+_MAX_PROJECT = 128
+_MAX_EXTRA_CONTEXT = 20_000
+_MAX_STACK_ITEMS = 30
+_MAX_STACK_ITEM = 64
+_MAX_PREV_OUTPUTS = 20
+_MAX_PREV_OUTPUT = 50_000
+
+StackItem = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_STACK_ITEM)]
+RoleKey = Annotated[str, StringConstraints(max_length=32)]
+PrevOutput = Annotated[str, StringConstraints(max_length=_MAX_PREV_OUTPUT)]
+
+
+def _strip_text(value: Any) -> Any:
+    """L7: bỏ khoảng trắng đầu/cuối TRƯỚC kiểm tra min_length (chỉ khoảng trắng → 422)."""
+    return value.strip() if isinstance(value, str) else value
+
+
+def _blank_to_none(value: Any) -> Any:
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
 
 class AgentStepRequest(BaseModel):
-    user_input: str = Field(..., min_length=1,
+    user_input: str = Field(..., min_length=1, max_length=_MAX_USER_INPUT,
                             description="Mục tiêu kinh doanh hoặc context đầu vào cho agent")
     project: str | None = Field(
-        None, description="RAG project filter (ví dụ: 'yanlib')")
+        None, max_length=_MAX_PROJECT, description="RAG project filter (ví dụ: 'yanlib')")
     extra_context: str | None = Field(
-        None, description="Context bổ sung để chèn vào")
-    prev_outputs: dict[str, str] | None = Field(
-        None, description="Output của các bước trước để chèn vào context (role → text)"
+        None, max_length=_MAX_EXTRA_CONTEXT, description="Context bổ sung để chèn vào")
+    prev_outputs: dict[RoleKey, PrevOutput] | None = Field(
+        None, max_length=_MAX_PREV_OUTPUTS,
+        description="Output của các bước trước để chèn vào context (role → text)",
     )
-    tech_stack: list[str] | None = Field(
-        None, description="Danh sách tech stack bắt buộc. Ví dụ: ['nestjs', 'reactjs', 'mongodb']")
+    tech_stack: list[StackItem] | None = Field(
+        None, max_length=_MAX_STACK_ITEMS,
+        description="Danh sách tech stack bắt buộc. Ví dụ: ['nestjs', 'reactjs', 'mongodb']")
     rag_enabled: bool = Field(
         True, description="Có query RAG knowledge base không")
     rag_top_k: int = Field(RAG_TOP_K, ge=1, le=20)
+
+    _strip_input = field_validator("user_input", mode="before")(_strip_text)
+    _strip_optional = field_validator("project", "extra_context", mode="before")(_blank_to_none)
 
 
 class AgentStepResponse(BaseModel):
@@ -282,24 +456,30 @@ class AgentStepResponse(BaseModel):
     name: str
     model: str
     output: str
+    # Bổ sung (P4/M14): trạng thái có kiểu + metric của bước.
+    ok: bool = True
+    error: str | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorkflowRunRequest(BaseModel):
-    user_input: str = Field(..., min_length=1,
+    user_input: str = Field(..., min_length=1, max_length=_MAX_USER_INPUT,
                             description="Mục tiêu kinh doanh / ý tưởng project để chạy qua SDLC")
     project: str | None = Field(
-        None, description="RAG project filter (ví dụ: 'yanlib')")
+        None, max_length=_MAX_PROJECT, description="RAG project filter (ví dụ: 'yanlib')")
     rag_enabled: bool = Field(True)
     rag_top_k: int = Field(RAG_TOP_K, ge=1, le=20)
-    tech_stack: list[str] | None = Field(
+    tech_stack: list[StackItem] | None = Field(
         None,
+        max_length=_MAX_STACK_ITEMS,
         description=(
             "Danh sách tech stack bắt buộc (ngôn ngữ, framework, DB, infra). "
-            "Ví dụ: ['nestjs', 'reactjs', 'mongodb', 'k8s', 'react native']. "
-            "TA Agent sẽ thiết kế kiến trúc dựa trên stack này; các agent khác "
-            "cũng sẽ bám sát đúng các công nghệ này."
+            "Ví dụ: ['nestjs', 'reactjs', 'mongodb', 'k8s', 'react native']."
         ),
     )
+
+    _strip_input = field_validator("user_input", mode="before")(_strip_text)
+    _strip_optional = field_validator("project", mode="before")(_blank_to_none)
 
 
 class WorkflowStatus(str, Enum):
@@ -319,6 +499,8 @@ CANCELLED_ERROR = "Đã hủy theo yêu cầu người dùng"
 UNLOADABLE_ERROR = "Không đọc được bản ghi workflow từ store — workflow không được chạy"
 # Lỗi gán cho run thoát bất thường (BaseException lọt qua `except Exception` của runner).
 ABORTED_ERROR = "Workflow dừng bất thường do lỗi hệ thống"
+# P4: circuit breaker mở (lỗi hạ tầng LLM liên tiếp) → workflow failed với lỗi này + chi tiết.
+CIRCUIT_OPEN_ERROR = "Workflow dừng: Ollama lỗi hạ tầng liên tiếp (circuit breaker mở)"
 
 
 class WorkflowRecord(BaseModel):
@@ -329,36 +511,48 @@ class WorkflowRecord(BaseModel):
     tech_stack: list[str] | None = None
     step_outputs: dict[str, str] = Field(default_factory=dict)
     completed_steps: list[str] = Field(default_factory=list)
-    # W6: các bước chạy xong nhưng trả về marker [LỖI ...]. Workflow vẫn 'completed'
-    # (stream hoàn tất); đây là nơi phơi bày lỗi từng node thay vì flip cả status.
+    # W6: các bước chạy xong nhưng thất bại (step_meta ok=False / output [LỖI ...]).
     failed_steps: list[str] = Field(default_factory=list)
     error: str | None = None
     artifacts: dict[str, list] = Field(default_factory=dict)
     created_at: str
     completed_at: str | None = None
-    # C2: vị trí trong hàng đợi khi đang pending chờ slot (1 = chạy kế tiếp); None khi
-    # không xếp hàng. Tính trực tiếp từ hàng đợi lúc GET — SQLite luôn lưu None.
+    # C2: vị trí trong hàng đợi khi đang pending (1 = chạy kế tiếp); tính lúc GET.
     queue_position: int | None = None
     # C1: đã có yêu cầu hủy cho run đang chạy — dừng sau node hiện tại.
     cancel_requested: bool = False
+    # ── Bổ sung (tương thích ngược — chỉ thêm field) ────────────────────────────
+    # M14: metric từng bước {role: {model, duration_s, prompt_eval_count, eval_count, retries, ...}}.
+    step_metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # P4: lỗi có kiểu của từng bước thất bại {role: error}.
+    step_errors: dict[str, str] = Field(default_factory=dict)
+    # M14: kết quả static check của file sinh ra {role: [finding...]}.
+    static_checks: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    # M11: bước có output dựa trên input cũ (phụ thuộc role đã regen nhưng không được chạy lại).
+    stale_steps: list[str] = Field(default_factory=list)
+    # Bước đang chạy (None khi chờ / đã kết thúc).
+    current_step: str | None = None
+    # Tăng mỗi lần ghi store — ETag của GET /workflow/{id}/status dựa vào đây.
+    revision: int = 0
+    # M10: số lần đã tự chạy tiếp sau restart.
+    resume_attempts: int = 0
+    # Tham số run (để resume dựng lại request).
+    rag_enabled: bool = True
+    rag_top_k: int = RAG_TOP_K
 
 
 # Số workflow tối đa GET /workflows trả về mặc định (UI render mọi dòng).
 _LIST_DEFAULT_LIMIT = 50
 # Số vòng lặp Clarifier re-generation tối đa. 0 = tắt toàn bộ tính năng.
-# Tăng lên 2 nếu muốn nhiều vòng tinh chỉnh hơn (tốn thêm thời gian).
 _CLARIFIER_REGEN_LOOPS: int = int(os.environ.get("CLARIFIER_REGEN_LOOPS", "1"))
-# W1: ngân sách thời gian tổng cho một workflow (giây). 0 = không giới hạn.
-# Được kiểm tra giữa các node — node đang chạy không bị hủy giữa chừng, nhưng
-# stream dừng sớm sau khi node hiện tại trả về nếu đã vượt ngân sách.
-_WORKFLOW_MAX_SECONDS: int = int(os.environ.get("WORKFLOW_MAX_SECONDS", "0"))
+# W1/M9: ngân sách thời gian tổng cho một workflow (giây). Mặc định 7.200 (2 giờ); đặt
+# tường minh 0 = không giới hạn. Được kiểm tra giữa các node VÀ giữa các file/lời gọi LLM
+# trong node (RunContext): hết giờ → node coding dừng với output một phần.
+_WORKFLOW_MAX_SECONDS: int = _env_int("WORKFLOW_MAX_SECONDS", 7200)
 
 
 def _concurrency_from_env() -> int:
-    """C2 — số workflow chạy đồng thời từ env WORKFLOW_CONCURRENCY (rỗng/không đặt → 1).
-
-    Giá trị không phải số nguyên hoặc < 1 → cảnh báo và dùng 1 (không chặn khởi động).
-    """
+    """C2 — số workflow chạy đồng thời từ env WORKFLOW_CONCURRENCY (rỗng/không đặt → 1)."""
     raw = os.environ.get("WORKFLOW_CONCURRENCY", "").strip()
     if not raw:
         return 1
@@ -373,52 +567,73 @@ def _concurrency_from_env() -> int:
     return value
 
 
-# C2: số workflow chạy đồng thời (= số thread worker của hàng đợi). Mặc định 1: Ollama chỉ
-# có một slot và một model nạp sẵn — chạy song song chỉ làm model bị swap liên tục.
 _WORKFLOW_CONCURRENCY: int = _concurrency_from_env()
 
 
-# ── Hàng đợi workflow (C2) + hủy (C1) ───────────────────────────────────────────
+# ── Hàng đợi workflow (C2) + hủy (C1) + /agent (H6) ────────────────────────────
+
+class QueueFullError(RuntimeError):
+    """Hàng đợi đã đủ WORKFLOW_MAX_QUEUE run đang chờ (→ HTTP 429)."""
+
+
+class _SingleStepJob:
+    """H6 — một lời gọi POST /agent/{role} chạy trong slot của hàng đợi (chung với workflow).
+
+    Kết quả trả qua *future*. *ctx* mang cờ hủy (client ngắt kết nối) + hạn chót.
+    """
+
+    def __init__(self, fn: Callable[[], Any], ctx: RunContext) -> None:
+        self.fn = fn
+        self.ctx = ctx
+        self.future: Future[Any] = Future()
+
+    def run(self) -> None:
+        if not self.future.set_running_or_notify_cancel():
+            return
+        try:
+            with use_run(self.ctx):
+                self.ctx.check()
+                result = self.fn()
+        except BaseException as exc:  # noqa: BLE001 — chuyển mọi lỗi (kể cả tín hiệu dừng) cho endpoint
+            self.future.set_exception(exc)
+        else:
+            self.future.set_result(result)
+
 
 class _ActiveRun:
     """Trạng thái của một run đang giữ slot — chỉ đọc/ghi dưới lock của hàng đợi."""
 
-    __slots__ = ("cancel_requested", "decided")
+    __slots__ = ("cancel_event", "cancel_requested", "decided")
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_event: threading.Event | None = None) -> None:
         self.cancel_requested = False  # C1: đã có yêu cầu hủy
         self.decided = False  # đã chốt trạng thái cuối → yêu cầu hủy mới bị từ chối (409)
+        # M9: sự kiện hủy truyền vào RunContext — node / vòng sinh file thấy NGAY khi hủy.
+        self.cancel_event = cancel_event or threading.Event()
 
 
 _Runner = Callable[[str, WorkflowRunRequest, "_WorkflowRunQueue"], None]
 
 
 class _WorkflowRunQueue:
-    """Hàng đợi FIFO + slot chạy workflow (C2) và cờ hủy (C1); mọi trạng thái dưới MỘT lock.
+    """Hàng đợi FIFO + slot chạy (C2), cờ hủy (C1), giới hạn độ dài (M12); một lock.
 
-    - ``concurrency`` thread worker daemon (tạo lười ở lần ``submit`` đầu) lấy run ĐẦU
-      hàng khi còn slot, gọi ``runner(workflow_id, req, queue)`` rồi trả slot trong
-      ``finally``. Worker bắt mọi exception để không bao giờ chết (mất slot vĩnh viễn).
-    - Không dùng BackgroundTasks: run đang chờ không chiếm thread-pool của endpoint sync
-      (anyio mặc định 40 thread — vài chục run xếp hàng sẽ làm treo GET/health/cancel),
-      và hàng đợi không phụ thuộc việc background task của request có được chạy hay không.
-    - Không dùng threading.Semaphore trần: semaphore không bảo đảm FIFO, không cho biết vị
-      trí hàng đợi và không loại được run bị hủy khi đang chờ.
-    - ``lock`` (Condition trên RLock — re-entrant) được endpoint giữ cho thao tác ghép
-      "kiểm tra hàng đợi + đọc/ghi SQLite" để không đan xen với worker.
+    - ``concurrency`` thread worker daemon (tạo lười ở lần ``submit`` đầu) lấy job ĐẦU hàng
+      khi còn slot rồi trả slot trong ``finally``. Job là workflow (``runner(workflow_id,
+      req, queue)``) hoặc ``_SingleStepJob`` của POST /agent/{role} (H6) — cả hai chung slot
+      Ollama nên không bao giờ chạy song song quá ``concurrency``.
+    - ``max_waiting`` > 0: ``submit`` raise QueueFullError khi số job đang chờ đã đạt giới
+      hạn (``force=True`` bỏ qua — dùng cho resume lúc khởi động).
 
-    Trạng thái của một workflow_id (``state()``):
-        "waiting"   — trong hàng đợi, chưa có slot
-        "running"   — đang giữ slot, chưa chốt trạng thái cuối
-        "finishing" — đã chốt trạng thái cuối (``decide()``), đang ghi DB/log rồi trả slot
-        None        — hàng đợi này không quản lý (đã xong, chưa từng submit, process cũ)
+    Trạng thái của một id (``state()``): "waiting" | "running" | "finishing" | None.
     """
 
-    def __init__(self, concurrency: int, runner: _Runner) -> None:
+    def __init__(self, concurrency: int, runner: _Runner, max_waiting: int = 0) -> None:
         self.concurrency = max(1, int(concurrency))
+        self.max_waiting = max(0, int(max_waiting))
         self._runner = runner
         self._cond = threading.Condition()
-        self._waiting: deque[tuple[str, WorkflowRunRequest]] = deque()
+        self._waiting: deque[tuple[str, Any]] = deque()
         self._active: dict[str, _ActiveRun] = {}
         self._workers: list[threading.Thread] = []
         self._closed = False
@@ -435,11 +650,16 @@ class _WorkflowRunQueue:
 
     # ── Xếp hàng + worker ─────────────────────────────────────────────────────
 
-    def submit(self, workflow_id: str, req: WorkflowRunRequest) -> int | None:
-        """Thêm run vào cuối hàng; trả queue_position ngay sau khi xếp (None = chạy ngay)."""
+    def submit(self, workflow_id: str, req: Any, *, force: bool = False) -> int | None:
+        """Thêm job vào cuối hàng; trả queue_position ngay sau khi xếp (None = chạy ngay).
+
+        Raise QueueFullError khi hàng đợi đầy (trừ khi *force*).
+        """
         with self._cond:
             if self._closed:
                 raise RuntimeError("Hàng đợi workflow đã đóng")
+            if not force and self.max_waiting and self._queued_locked() >= self.max_waiting:
+                raise QueueFullError(f"Hàng đợi đầy ({self.max_waiting} job đang chờ)")
             self._waiting.append((workflow_id, req))
             while len(self._workers) < self.concurrency:
                 worker = threading.Thread(
@@ -452,6 +672,11 @@ class _WorkflowRunQueue:
             self._cond.notify_all()
             return self._position_locked(workflow_id)
 
+    def _queued_locked(self) -> int:
+        """Số job thực sự phải chờ (trừ phần sẽ lấy ngay slot đang rảnh)."""
+        free_slots = max(0, self.concurrency - len(self._active))
+        return max(0, len(self._waiting) - free_slots)
+
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
@@ -459,27 +684,30 @@ class _WorkflowRunQueue:
                     self._cond.wait()
                 if self._closed:
                     return
-                workflow_id, req = self._waiting.popleft()
-                self._active[workflow_id] = _ActiveRun()
+                job_id, payload = self._waiting.popleft()
+                cancel_event = payload.ctx.cancel_event if isinstance(payload, _SingleStepJob) else None
+                self._active[job_id] = _ActiveRun(cancel_event)
                 self._cond.notify_all()
             try:
-                self._runner(workflow_id, req, self)
+                if isinstance(payload, _SingleStepJob):
+                    payload.run()
+                else:
+                    self._runner(job_id, payload, self)
             except BaseException:  # worker không được chết — mất worker = mất slot vĩnh viễn
-                logger.exception("Workflow %s: lỗi không xử lý được trong worker hàng đợi", workflow_id)
+                logger.exception("Job %s: lỗi không xử lý được trong worker hàng đợi", job_id)
             finally:
                 with self._cond:
-                    self._active.pop(workflow_id, None)
+                    self._active.pop(job_id, None)
                     self._cond.notify_all()
 
     def close(self, timeout: float | None = None) -> bool:
-        """Đóng hàng đợi: worker rảnh thoát ngay, worker đang chạy thoát sau run hiện tại;
-        run còn chờ KHÔNG được chạy. Chờ worker thoát tối đa *timeout* giây.
-
-        Trả True nếu mọi worker đã thoát. Dùng cho test; production để process thoát
-        (worker là daemon, run dở dang được recovery lúc khởi động lại).
-        """
+        """Đóng hàng đợi: worker rảnh thoát ngay, worker đang chạy thoát sau job hiện tại;
+        job còn chờ KHÔNG được chạy. Trả True nếu mọi worker đã thoát (dùng cho test)."""
         with self._cond:
             self._closed = True
+            for _, payload in self._waiting:
+                if isinstance(payload, _SingleStepJob):
+                    payload.future.cancel()
             self._cond.notify_all()
             workers = list(self._workers)
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -502,7 +730,6 @@ class _WorkflowRunQueue:
     def _position_locked(self, workflow_id: str) -> int | None:
         for idx, (wid, _) in enumerate(self._waiting):
             if wid == workflow_id:
-                # Slot đang rảnh sẽ được các run đầu hàng lấy ngay → chúng không "xếp hàng".
                 free_slots = max(0, self.concurrency - len(self._active))
                 position = idx + 1 - free_slots
                 return position if position > 0 else None
@@ -514,25 +741,38 @@ class _WorkflowRunQueue:
             run = self._active.get(workflow_id)
             return self._position_locked(workflow_id), bool(run and run.cancel_requested)
 
+    def depth(self) -> tuple[int, int]:
+        """(số job đang chờ, số job đang chạy) — cho metric."""
+        with self._cond:
+            return len(self._waiting), len(self._active)
+
+    def cancel_event(self, workflow_id: str) -> threading.Event | None:
+        with self._cond:
+            run = self._active.get(workflow_id)
+            return run.cancel_event if run else None
+
     # ── Hủy ───────────────────────────────────────────────────────────────────
 
     def remove_waiting(self, workflow_id: str) -> bool:
-        """Bỏ run khỏi hàng đợi (hủy khi đang chờ) — run sẽ không bao giờ nhận slot."""
+        """Bỏ job khỏi hàng đợi (hủy khi đang chờ) — job sẽ không bao giờ nhận slot."""
         with self._cond:
-            for idx, (wid, _) in enumerate(self._waiting):
+            for idx, (wid, payload) in enumerate(self._waiting):
                 if wid == workflow_id:
                     del self._waiting[idx]
+                    if isinstance(payload, _SingleStepJob):
+                        payload.future.cancel()
                     self._cond.notify_all()
                     return True
             return False
 
     def request_cancel(self, workflow_id: str) -> bool:
-        """Đặt cờ hủy cho run đang chạy chưa chốt trạng thái cuối; False nếu không áp dụng."""
+        """Đặt cờ hủy (và cancel_event) cho run đang chạy chưa chốt; False nếu không áp dụng."""
         with self._cond:
             run = self._active.get(workflow_id)
             if run is None or run.decided:
                 return False
             run.cancel_requested = True
+            run.cancel_event.set()
             return True
 
     def is_cancel_requested(self, workflow_id: str) -> bool:
@@ -541,10 +781,7 @@ class _WorkflowRunQueue:
             return bool(run and run.cancel_requested)
 
     def decide(self, workflow_id: str) -> bool:
-        """Chốt trạng thái cuối của run đang chạy; True nếu đã có yêu cầu hủy.
-
-        Sau lời gọi này mọi yêu cầu hủy bị từ chối (409) → kết quả đã chốt không đổi nữa.
-        """
+        """Chốt trạng thái cuối của run đang chạy; True nếu đã có yêu cầu hủy."""
         with self._cond:
             run = self._active.get(workflow_id)
             if run is None:
@@ -558,19 +795,17 @@ _run_queue_lock = threading.Lock()
 
 
 def _get_run_queue() -> _WorkflowRunQueue:
-    """Hàng đợi dùng chung, tạo lười với _WORKFLOW_CONCURRENCY slot (thread-safe).
-
-    Không tạo thread nào cho tới lần submit đầu. Hàng đợi đã close() được thay bằng cái mới.
-    """
+    """Hàng đợi dùng chung, tạo lười với _WORKFLOW_CONCURRENCY slot (thread-safe)."""
     global _run_queue
     queue = _run_queue
     if queue is None or queue.closed:
         with _run_queue_lock:
             if _run_queue is None or _run_queue.closed:
-                # Lambda → tra _run_workflow_task lúc chạy (định nghĩa bên dưới, test patch được).
+                # Lambda → tra _run_workflow_task lúc chạy (test patch được).
                 _run_queue = _WorkflowRunQueue(
                     _WORKFLOW_CONCURRENCY,
                     lambda wid, req, q: _run_workflow_task(wid, req, q),
+                    max_waiting=_WORKFLOW_MAX_QUEUE,
                 )
             queue = _run_queue
     return queue
@@ -599,6 +834,58 @@ def _sanitize_input(text: str) -> str:
     return sanitized.strip()
 
 
+
+
+# ── workflow_id ────────────────────────────────────────────────────────────────
+# L5: id hợp lệ cho tra cứu store (uuid4 do server sinh; id ngắn chữ-số chỉ có trong dữ
+# liệu cũ / test). Đọc disk (episodic JSONL, artifact) để dựng lại run cũ CHỈ với UUID
+# chuẩn → id rác trả 404 ngay, không quét file.
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _is_valid_id(workflow_id: str) -> bool:
+    return bool(_ID_RE.match(workflow_id))
+
+
+def _is_uuid(workflow_id: str) -> bool:
+    return bool(_UUID_RE.match(workflow_id))
+
+
+def _require_valid_id(workflow_id: str) -> None:
+    if not _is_valid_id(workflow_id):
+        raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id[:80]}' không tìm thấy.")
+
+
+# ── Episodic log (JSONL, xoay vòng theo kích thước — L5) ─────────────────────────
+
+_runs_log_lock = threading.Lock()
+
+
+def _runs_log_path() -> Path:
+    return Path(MEMORY_DIR) / "episodic" / "workflow_runs.jsonl"
+
+
+def _runs_log_files() -> list[Path]:
+    """File log hiện tại + các bản xoay vòng, MỚI NHẤT trước."""
+    path = _runs_log_path()
+    return [path, *(path.with_name(f"{path.name}.{i}") for i in range(1, max(0, _RUNS_LOG_BACKUPS) + 1))]
+
+
+def _rotate_runs_log_locked(path: Path) -> None:
+    """Xoay vòng khi file >= WORKFLOW_RUNS_LOG_MAX_BYTES: .jsonl → .1 → .2 ... (giữ N bản)."""
+    if _RUNS_LOG_MAX_BYTES <= 0 or not path.exists() or path.stat().st_size < _RUNS_LOG_MAX_BYTES:
+        return
+    if _RUNS_LOG_BACKUPS <= 0:
+        path.unlink()
+        return
+    for i in range(_RUNS_LOG_BACKUPS - 1, 0, -1):
+        src = path.with_name(f"{path.name}.{i}")
+        if src.exists():
+            src.replace(path.with_name(f"{path.name}.{i + 1}"))
+    path.replace(path.with_name(f"{path.name}.1"))
+
+
 def _log_workflow_run(
     workflow_id: str,
     project: str | None,
@@ -608,15 +895,10 @@ def _log_workflow_run(
     error: str | None,
     duration_seconds: float,
 ) -> None:
-    """Ghi thông tin workflow run ra file JSONL để làm dữ liệu lịch sử (episodic memory).
-
-    Mỗi dòng JSONL lưu: workflow_id, project, user_input (500 ký tự đầu),
-    danh sách bước đã chạy, số bước, trạng thái, lỗi, thời gian chạy và timestamp.
-    Non-fatal: lỗi ghi file chỉ ghi warning log, không làm gán đoạn workflow.
-    """
+    """Ghi một dòng JSONL (episodic memory) khi run KẾT THÚC. Non-fatal."""
     try:
-        log_dir = Path(MEMORY_DIR) / "episodic"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = _runs_log_path()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "workflow_id": workflow_id,
             "project": project,
@@ -628,20 +910,45 @@ def _log_workflow_run(
             "duration_seconds": round(duration_seconds, 2),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        log_file = log_dir / "workflow_runs.jsonl"
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with _runs_log_lock:
+            _rotate_runs_log_locked(log_file)
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         logger.debug("Workflow run logged: %s", workflow_id)
     except Exception as exc:
         logger.warning("Workflow run logging failed (non-fatal): %s", exc)
 
 
-def _store_workflow(record: WorkflowRecord) -> None:
-    """Lưu (upsert) *record* vào SQLite store; retention do store tự áp dụng.
+def _find_logged_run(workflow_id: str) -> dict | None:
+    """Dòng JSONL MỚI NHẤT của *workflow_id*: đọc file mới nhất trước, từ cuối lên, dừng ở
+    dòng khớp đầu tiên (không parse JSON dòng không chứa id). File bị giới hạn kích thước."""
+    needle = f'"{workflow_id}"'
+    for log_file in _runs_log_files():
+        try:
+            if not log_file.exists():
+                continue
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as exc:
+            logger.warning("W2: đọc episodic log %s thất bại (non-fatal): %s", log_file, exc)
+            continue
+        for line in reversed(lines):
+            if needle not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(entry, dict) and entry.get("workflow_id") == workflow_id:
+                return entry
+    return None
 
-    C4 giữ nguyên: store chỉ xóa bản ghi đã KẾT THÚC — run pending/running không bị xóa.
-    """
+
+def _store_workflow(record: WorkflowRecord) -> None:
+    """Lưu (upsert) *record* vào SQLite store (tăng revision); retention do store áp dụng."""
+    record.revision += 1
     _get_store().save(record.model_dump(mode="json"))
+
+
 
 
 def _persist(record: WorkflowRecord) -> None:
@@ -698,41 +1005,22 @@ def _load_workflow(workflow_id: str) -> WorkflowRecord | None:
         return None
 
 
+
+
 def _reconstruct_from_disk(workflow_id: str) -> WorkflowRecord | None:
     """W2 — fallback: dựng lại WorkflowRecord từ disk cho run cũ KHÔNG có trong SQLite store.
 
-    Chỉ dùng khi store không có bản ghi (run trước khi có SQLite, hoặc đã bị retention
-    xóa). Kết quả chỉ để đọc — KHÔNG ghi ngược vào store.
-
-    Nguồn dữ liệu bền vững: episodic JSONL (metadata: status, project, completed_steps,
-    error, timestamp) + artifacts trên disk (_output.md của từng role → step_outputs).
-    Không khôi phục được output của role không sinh artifact (planning roles). Trả về
-    None nếu không có cả episodic entry lẫn artifact nào trên disk.
-
-    Dòng JSONL chỉ được ghi khi run KẾT THÚC. Có artifact mà không có dòng JSONL nghĩa là
-    container đã chết giữa chừng → báo failed với lỗi INTERRUPTED_ERROR (không phải
-    completed như trước) và completed_at=None.
+    Chỉ với workflow_id là UUID chuẩn (L5 — id khác trả None ngay, không đọc disk). Nguồn:
+    episodic JSONL (dòng mới nhất, đọc ngược) + artifacts trên disk (_output.md → step_outputs).
+    Có artifact mà không có dòng JSONL ⇒ run chết giữa chừng ⇒ failed + INTERRUPTED_ERROR.
     """
+    if not _is_uuid(workflow_id):
+        return None
     disk_arts = _list_artifacts(workflow_id)
-    meta: dict | None = None
-    try:
-        log_file = Path(MEMORY_DIR) / "episodic" / "workflow_runs.jsonl"
-        if log_file.exists():
-            with open(log_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        entry = json.loads(line)
-                    except Exception:
-                        continue
-                    if entry.get("workflow_id") == workflow_id:
-                        meta = entry  # giữ dòng cuối cùng (mới nhất) khớp id
-    except Exception as exc:
-        logger.warning("W2: đọc episodic log thất bại (non-fatal): %s", exc)
-
+    meta = _find_logged_run(workflow_id)
     if not disk_arts and not meta:
         return None
 
-    # Khôi phục step_outputs từ _output.md của từng role có artifact trên disk.
     step_outputs: dict[str, str] = {}
     for role in disk_arts:
         res = _read_artifact(workflow_id, role, "_output.md")
@@ -741,7 +1029,6 @@ def _reconstruct_from_disk(workflow_id: str) -> WorkflowRecord | None:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     if meta is None:
-        # Không có dòng hoàn tất trong JSONL → run bị gián đoạn giữa chừng.
         return WorkflowRecord(
             workflow_id=workflow_id,
             status=WorkflowStatus.failed,
@@ -760,7 +1047,6 @@ def _reconstruct_from_disk(workflow_id: str) -> WorkflowRecord | None:
     except ValueError:
         status = WorkflowStatus.failed
     if status in (WorkflowStatus.pending, WorkflowStatus.running):
-        # JSONL chỉ ghi lúc kết thúc — trạng thái "đang chạy" ở đây là dữ liệu bất thường.
         status = WorkflowStatus.failed
     return WorkflowRecord(
         workflow_id=workflow_id,
@@ -777,7 +1063,6 @@ def _reconstruct_from_disk(workflow_id: str) -> WorkflowRecord | None:
 
 
 # ── Task chạy toàn bộ SDLC workflow (trong thread worker của hàng đợi) ─────────────────────
-
 def _mark_cancelled(record: WorkflowRecord) -> None:
     """Đưa *record* về trạng thái kết thúc cancelled (C1)."""
     record.status = WorkflowStatus.cancelled
@@ -820,28 +1105,72 @@ def _finish_unloadable_run(workflow_id: str, req: WorkflowRunRequest, queue: _Wo
     )
 
 
+
+
+def _summarize_errors(node_errors: dict[str, str]) -> str | None:
+    return "; ".join(list(node_errors.values())[:5]) or None
+
+
+def _next_role(after: str | None, skip: set[str] | frozenset[str] = frozenset()) -> str | None:
+    """Role kế tiếp trong pipeline sau *after* (bỏ qua *skip*) — cho record.current_step."""
+    start = WORKFLOW_STEPS.index(after) + 1 if after in WORKFLOW_STEPS else 0
+    return next((r for r in WORKFLOW_STEPS[start:] if r not in skip), None)
+
+
+def _apply_node_update(
+    record: WorkflowRecord, node_name: str, node_output: dict, node_errors: dict[str, str],
+) -> None:
+    """Gộp update của một node vào *record* (output, thất bại có kiểu, metric, artifact)."""
+    meta_map = node_output.get("step_meta") or {}
+    outputs = node_output.get("step_outputs") or {}
+    record.step_outputs.update(outputs)
+    for role, out in outputs.items():
+        raw_meta = meta_map.get(role) if isinstance(meta_map, dict) else None
+        meta = raw_meta if isinstance(raw_meta, dict) else None
+        # P4: thất bại xác định bởi step_meta.ok; thiếu meta (graph cũ / test) → tiền tố [LỖI.
+        failed = (meta.get("ok") is False) if meta is not None else bool(out) and out.startswith("[LỖI")
+        if meta is not None:
+            if meta.get("metrics"):
+                record.step_metrics[role] = dict(meta["metrics"])
+            if isinstance(meta.get("static_checks"), list):
+                record.static_checks[role] = meta["static_checks"]
+        if failed:
+            if role not in record.failed_steps:
+                record.failed_steps.append(role)
+            err = (meta or {}).get("error") or (out.splitlines()[0][:300] if out else "step failed")
+            record.step_errors[role] = str(err)
+            continue
+        if role in record.failed_steps:  # resume: bước lỗi lần trước nay chạy lại thành công
+            record.failed_steps.remove(role)
+        record.step_errors.pop(role, None)
+        node_errors.pop(role, None)
+        if role in _ARTIFACT_ROLES and out and not (meta or {}).get("resumed"):
+            arts = _extract_artifacts(role, out, record.workflow_id)
+            if arts:
+                record.artifacts[role] = arts
+    if "completed_steps" in node_output:
+        record.completed_steps = list(dict.fromkeys(record.completed_steps + node_output["completed_steps"]))
+    if node_output.get("error"):
+        node_errors[node_name] = str(node_output["error"])
+    last = next(reversed(outputs), None) if outputs else node_name
+    record.current_step = _next_role(last)
+
+
 def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _WorkflowRunQueue) -> None:
-    """Thực thi toàn bộ SDLC LangGraph workflow và cập nhật WorkflowRecord.
+    """Thực thi SDLC LangGraph workflow và cập nhật WorkflowRecord (trong worker của hàng đợi).
 
-    Được gọi bởi thread worker của *queue* SAU KHI run đã nhận slot; worker trả slot khi
-    hàm này kết thúc (kể cả khi raise).
-
-    Thread-safety:
-    - Chỉ một worker chạy mỗi workflow_id; task giữ bản WorkflowRecord riêng (đọc từ store)
-      và là nơi DUY NHẤT ghi record này cho tới khi kết thúc — endpoint hủy chỉ đặt cờ
-      trong hàng đợi, không ghi record đang chạy.
-    - Sau mỗi thay đổi đáng kể (running, mỗi node, mỗi bước regen, kết thúc) record được
-      ghi lại vào SQLite qua _persist() → GET /workflow/{id} phản ánh tiến trình.
-
-    Hủy (C1): cờ hủy được kiểm tra ngay khi nhận slot, giữa hai node (trước kiểm tra ngân
-    sách W1) và trước mỗi bước của Clarifier regen loop — LLM call đang chạy không ngắt
-    được nên node hiện tại luôn chạy nốt. Trạng thái cuối được chốt bằng queue.decide()
-    dưới lock: yêu cầu hủy đã được chấp nhận trước thời điểm đó luôn cho kết quả
-    cancelled, kể cả khi nó đến lúc node cuối đang chạy.
-
-    Mọi đường thoát đều chốt một trạng thái cuối: không đọc được record ⇒ failed (không chạy
-    node nào); BaseException (không phải Exception) ⇒ failed với ABORTED_ERROR rồi vẫn được
-    ném tiếp cho worker ghi log — record không bao giờ kẹt pending/running.
+    - Task giữ bản WorkflowRecord riêng và là nơi DUY NHẤT ghi record cho tới khi kết thúc;
+      ghi lại sau mỗi node / bước regen (_persist) → GET /workflow/{id} thấy tiến trình.
+    - M9: RunContext (cancel_event của hàng đợi + hạn chót WORKFLOW_MAX_SECONDS + circuit
+      breaker) được đăng ký theo run_id; node tra lại qua state["run_id"] và kiểm tra giữa
+      các file / lời gọi LLM. Tín hiệu dừng thoát khỏi graph.stream():
+        WorkflowCancelled → cancelled; WorkflowDeadlineExceeded → completed + "[Timeout ...]";
+        CircuitOpenError → failed (CIRCUIT_OPEN_ERROR + chi tiết).
+      Ngoài ra W1 vẫn kiểm tra ngân sách giữa hai node (không mất output node vừa xong).
+    - M10: record đã có completed_steps (resume sau restart) → output đã lưu được nạp vào
+      state và các bước đã xong thành công nằm trong skip_roles (không gọi lại LLM).
+    - Hủy (C1): trạng thái cuối được chốt bằng queue.decide() dưới lock — yêu cầu hủy được
+      chấp nhận trước thời điểm đó luôn cho kết quả cancelled.
     """
     try:
         record = _load_workflow(workflow_id)
@@ -853,7 +1182,6 @@ def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _Workfl
         _finish_unloadable_run(workflow_id, req, queue)
         return
     if record.status in _TERMINAL_STATUSES:
-        # Phòng thủ: record đã kết thúc (đã hủy / recovery) thì không bao giờ chạy lại.
         logger.warning(
             "Workflow %s đã kết thúc (status=%s) — bỏ qua, không chạy.", workflow_id, record.status.value
         )
@@ -862,10 +1190,15 @@ def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _Workfl
     def _cancel_requested() -> bool:
         return queue.is_cancel_requested(workflow_id)
 
-    # user_input đã được sanitize lúc enqueue và lưu vào record — tái sử dụng trực tiếp
-    # thay vì sanitize lại từ req.user_input để đảm bảo nhất quán.
     sanitized_input = record.user_input
+    ctx = RunContext.with_budget(
+        workflow_id, float(_WORKFLOW_MAX_SECONDS), queue.cancel_event(workflow_id) or threading.Event(),
+    )
+    register_run(ctx)
 
+    skip_roles = [
+        r for r in record.completed_steps if r in record.step_outputs and r not in record.failed_steps
+    ]
     initial_state: SDLCState = {
         "project": req.project,
         "user_input": sanitized_input,
@@ -874,67 +1207,43 @@ def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _Workfl
         "rag_top_k": req.rag_top_k,
         "rag_api_url": RAG_API_URL,
         "ollama_base_url": OLLAMA_BASE_URL,
-        "step_outputs": {},
+        "step_outputs": dict(record.step_outputs) if skip_roles else {},
+        "step_meta": {},
         "completed_steps": [],
         "error": None,
+        "run_id": workflow_id,
+        "skip_roles": skip_roles,
     }
+    if skip_roles:
+        logger.info("Workflow %s: resume — bỏ qua %d bước đã xong: %s", workflow_id, len(skip_roles), skip_roles)
 
     _start = time.monotonic()
     try:
-        # role → tóm tắt lỗi của node đó (thứ tự chèn = thứ tự chạy). Theo role để regen
-        # thành công gỡ được đúng lỗi của bước đó khỏi record.error.
-        _node_errors: dict[str, str] = {}
+        # role → tóm tắt lỗi của node (thứ tự chạy). Resume: lỗi cũ của bước còn failed.
+        _node_errors: dict[str, str] = {
+            r: f"Bước '{r}' thất bại: {e}" for r, e in record.step_errors.items() if r in record.failed_steps
+        }
         _timed_out = False
-        # Hủy được yêu cầu trong khoảnh khắc giữa lúc nhận slot và lúc bắt đầu → không chạy gì.
+        _circuit_error: str | None = None
         _cancelled = _cancel_requested()
         if _cancelled:
             logger.info("Workflow %s bị hủy ngay khi nhận slot — không chạy node nào.", workflow_id)
         else:
             record.status = WorkflowStatus.running
+            record.current_step = _next_role(None, set(skip_roles))
             _persist(record)
             logger.info("Workflow %s started", workflow_id)
             stream = get_workflow().stream(initial_state, stream_mode="updates")
             try:
                 for chunk in stream:
-                    # chunk = {ten_node: partial_state_dict} với stream_mode="updates".
-                    # Mỗi chunk cập nhật được ngay lập tức vào record để GET /workflow/{id}
-                    # phản ánh tiến trình real-time.
                     for _node_name, node_output in chunk.items():
                         if isinstance(node_output, dict):
-                            # Cập nhật real-time để GET /workflow/{id} phản ánh tiến trình
-                            if "step_outputs" in node_output:
-                                record.step_outputs.update(node_output["step_outputs"])
-                                for _role, _out in node_output["step_outputs"].items():
-                                    # W6: node trả về marker [LỖI ...] → ghi nhận failed_steps,
-                                    # KHÔNG flip cả workflow sang 'failed' và vẫn cho regen chạy.
-                                    if _out and _out.startswith("[LỖI"):
-                                        if _role not in record.failed_steps:
-                                            record.failed_steps.append(_role)
-                                    # Trích xuất artifact ngay sau mỗi coding node thành công.
-                                    # Non-fatal: lỗi extraction chỉ ghi log, không dừng workflow.
-                                    elif _role in _ARTIFACT_ROLES and _out:
-                                        _arts = _extract_artifacts(_role, _out, workflow_id)
-                                        if _arts:
-                                            record.artifacts[_role] = _arts
-                            if "completed_steps" in node_output:
-                                record.completed_steps = list(
-                                    dict.fromkeys(
-                                        record.completed_steps + node_output["completed_steps"]
-                                    )
-                                )
-                            if node_output.get("error"):
-                                _node_errors[_node_name] = str(node_output["error"])
-                    # Ghi tiến trình sau mỗi node để GET /workflow/{id} (đọc từ SQLite) thấy ngay.
+                            _apply_node_update(record, _node_name, node_output, _node_errors)
                     _persist(record)
-                    # C1: có yêu cầu hủy → dừng sau node vừa xong (ưu tiên hơn ngân sách W1).
                     if _cancel_requested():
                         _cancelled = True
-                        logger.info(
-                            "Workflow %s bị hủy — dừng sau %d node.",
-                            workflow_id, len(record.completed_steps),
-                        )
+                        logger.info("Workflow %s bị hủy — dừng sau %d node.", workflow_id, len(record.completed_steps))
                         break
-                    # W1: kiểm tra ngân sách thời gian SAU mỗi node (không mất output node vừa xong).
                     if _WORKFLOW_MAX_SECONDS and (time.monotonic() - _start) > _WORKFLOW_MAX_SECONDS:
                         _timed_out = True
                         logger.warning(
@@ -942,166 +1251,95 @@ def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _Workfl
                             workflow_id, _WORKFLOW_MAX_SECONDS, len(record.completed_steps),
                         )
                         break
+            except WorkflowCancelled:
+                _cancelled = True
+                logger.info("Workflow %s bị hủy giữa node — dừng ngay.", workflow_id)
+            except WorkflowDeadlineExceeded:
+                _timed_out = True
+                logger.warning("Workflow %s vượt ngân sách %ds giữa node — dừng.", workflow_id, _WORKFLOW_MAX_SECONDS)
+            except CircuitOpenError as exc:
+                _circuit_error = str(exc)
+                logger.error("Workflow %s: %s", workflow_id, exc)
             finally:
-                # Đóng generator ngay (không đợi GC) → chắc chắn không node nào chạy tiếp.
                 _close = getattr(stream, "close", None)
                 if callable(_close):
                     _close()
-        # Stream hoàn tất (hoặc dừng do timeout) ⇒ 'completed'. Lỗi từng node nằm trong
-        # failed_steps + record.error (tóm tắt); chỉ outer-except mới là 'failed' thật sự.
         if _node_errors:
-            record.error = "; ".join(list(_node_errors.values())[:5])
+            record.error = _summarize_errors(_node_errors)
         if _timed_out:
             record.error = (record.error + " | " if record.error else "") + \
                 f"[Timeout: vượt {_WORKFLOW_MAX_SECONDS}s, dừng sớm]"
-        # Chưa ghi 'completed' vào store ở đây: regen loop có thể chạy tiếp → client poll
-        # không được thấy 'completed' sớm rồi dừng. finally chốt + ghi trạng thái cuối.
-        if not _cancelled:
+        if _circuit_error is not None:
+            agent_metrics.inc_breaker_open()
+            record.status = WorkflowStatus.failed
+            record.error = f"{CIRCUIT_OPEN_ERROR}: {_circuit_error}"
+        elif not _cancelled:
             record.status = WorkflowStatus.completed
 
-        # ── Clarifier Regen Loop ───────────────────────────────────────────────────────────────────
-        # Chỉ chạy khi workflow hoàn thành (không timeout, không bị hủy) và
-        # CLARIFIER_REGEN_LOOPS > 0. Clarifier phân tích §10 để lấy danh sách agent cần
-        # re-gen, re-run từng agent, sau đó re-run Clarifier để đánh giá lại — lặp tối đa
-        # CLARIFIER_REGEN_LOOPS lần. C1: kiểm tra yêu cầu hủy trước mỗi lần chạy agent.
+        # ── Clarifier Regen Loop (regen.py) ─────────────────────────────────────────
         if (
             record.status == WorkflowStatus.completed
             and not _timed_out
             and not _cancelled
             and _CLARIFIER_REGEN_LOOPS > 0
         ):
-            _live_outputs: dict[str, str] = dict(record.step_outputs)
-            for _loop_idx in range(_CLARIFIER_REGEN_LOOPS):
-                if _cancel_requested():
-                    break
-                regen_roles = _parse_clarifier_regen_list(
-                    _live_outputs.get("clarifier", "")
-                )
-                if not regen_roles:
-                    logger.info(
-                        "Clarifier regen loop %d/%d: không có agent nào cần re-gen — dừng.",
-                        _loop_idx + 1, _CLARIFIER_REGEN_LOOPS,
-                    )
-                    break
-
-                logger.info(
-                    "Clarifier regen loop %d/%d: re-generating roles=%s",
-                    _loop_idx + 1, _CLARIFIER_REGEN_LOOPS, regen_roles,
-                )
-                record.status = WorkflowStatus.running
-                _persist(record)
-
-                # Re-run từng agent được đề xuất theo thứ tự WORKFLOW_STEPS (dependency order).
-                for _role in regen_roles:
-                    if _cancel_requested():
-                        break
-                    try:
-                        _new_output = run_single_step(
-                            role=_role,
-                            user_input=sanitized_input,
-                            project=req.project,
-                            prev_outputs=_live_outputs,
-                            tech_stack=req.tech_stack,
-                            rag_enabled=req.rag_enabled,
-                            rag_top_k=req.rag_top_k,
-                            ollama_base_url=OLLAMA_BASE_URL,
-                            rag_api_url=RAG_API_URL,
-                        )
-                        if _new_output.startswith("[LỖI"):
-                            # Coding role không sinh được file nào ở lần regen → giữ output +
-                            # artifacts cũ (giống nhánh exception bên dưới) thay vì ghi đè
-                            # bản đã chạy được bằng thông báo lỗi.
-                            logger.warning(
-                                "Clarifier regen loop %d: re-gen '%s' thất bại (non-fatal), "
-                                "giữ output cũ: %s",
-                                _loop_idx + 1, _role, _new_output.splitlines()[0][:300],
-                            )
-                            continue
-                        _live_outputs[_role] = _new_output
-                        record.step_outputs[_role] = _new_output
-                        # Lần chạy đầu lỗi nhưng regen thành công → bước không còn là lỗi:
-                        # gỡ khỏi failed_steps và tóm tắt lại record.error từ lỗi còn lại
-                        # (regen chỉ chạy khi không timeout → không có hậu tố [Timeout]).
-                        if _role in record.failed_steps:
-                            record.failed_steps.remove(_role)
-                        if _node_errors.pop(_role, None) is not None:
-                            record.error = "; ".join(list(_node_errors.values())[:5]) or None
-                        # Re-extract artifact nếu role này có file code — cập nhật artifacts sau re-gen.
-                        if _role in _ARTIFACT_ROLES and _new_output:
-                            _arts = _extract_artifacts(_role, _new_output, workflow_id)
-                            if _arts:
-                                record.artifacts[_role] = _arts
-                        logger.info(
-                            "Clarifier regen loop %d: %s re-generated (%d chars)",
-                            _loop_idx + 1, _role, len(_new_output),
-                        )
-                        _persist(record)
-                    except Exception as _regen_exc:
-                        logger.warning(
-                            "Clarifier regen loop %d: re-gen '%s' thất bại (non-fatal): %s",
-                            _loop_idx + 1, _role, _regen_exc,
-                        )
-
-                # C1: bị hủy giữa vòng regen → không re-run clarifier nữa.
-                if _cancel_requested():
-                    logger.info("Workflow %s bị hủy trong Clarifier regen loop — dừng.", workflow_id)
-                    break
-
-                # Re-run clarifier với outputs đã cập nhật
-                try:
-                    _new_clarifier = run_single_step(
-                        role="clarifier",
-                        user_input=sanitized_input,
-                        project=req.project,
-                        prev_outputs=_live_outputs,
-                        tech_stack=req.tech_stack,
-                        rag_enabled=req.rag_enabled,
-                        rag_top_k=req.rag_top_k,
-                        ollama_base_url=OLLAMA_BASE_URL,
-                        rag_api_url=RAG_API_URL,
-                    )
-                    _live_outputs["clarifier"] = _new_clarifier
-                    record.step_outputs["clarifier"] = _new_clarifier
-                    _persist(record)
-                    logger.info(
-                        "Clarifier regen loop %d: clarifier re-run xong (%d chars)",
-                        _loop_idx + 1, len(_new_clarifier),
-                    )
-                except Exception as _clarifier_exc:
-                    logger.warning(
-                        "Clarifier regen loop %d: clarifier re-run thất bại: %s — dừng loop.",
-                        _loop_idx + 1, _clarifier_exc,
-                    )
-                    break
-
+            deps = regen.RegenDeps(
+                run_single_step=lambda **kw: run_single_step(**kw),
+                parse_regen_list=lambda text: _parse_clarifier_regen_list(text),
+                extract_artifacts=lambda role, out, wid: _extract_artifacts(role, out, wid),
+                persist=_persist,
+                cancel_requested=_cancel_requested,
+                mark_running=lambda: setattr(record, "status", WorkflowStatus.running),
+                artifact_roles=_ARTIFACT_ROLES,
+                loops=_CLARIFIER_REGEN_LOOPS,
+                step_kwargs={
+                    "user_input": sanitized_input,
+                    "project": req.project,
+                    "tech_stack": req.tech_stack,
+                    "rag_enabled": req.rag_enabled,
+                    "rag_top_k": req.rag_top_k,
+                    "ollama_base_url": OLLAMA_BASE_URL,
+                    "rag_api_url": RAG_API_URL,
+                },
+            )
+            try:
+                with use_run(ctx):
+                    regen.run_regen_loop(record, _node_errors, deps)
+            except WorkflowCancelled:
+                logger.info("Workflow %s bị hủy trong Clarifier regen loop.", workflow_id)
+            except WorkflowDeadlineExceeded:
+                record.error = (record.error + " | " if record.error else "") + \
+                    f"[Timeout: vượt {_WORKFLOW_MAX_SECONDS}s trong regen, dừng sớm]"
+            except CircuitOpenError as exc:
+                agent_metrics.inc_breaker_open()
+                _circuit_error = str(exc)
+            record.current_step = None
             # W6: lỗi từng node không làm workflow 'failed' — giữ 'completed' sau regen.
-            record.status = WorkflowStatus.completed
-        # ── Kết thúc Clarifier Regen Loop ─────────────────────────────────────────
+            if _circuit_error is not None:
+                record.status = WorkflowStatus.failed
+                record.error = f"{CIRCUIT_OPEN_ERROR}: {_circuit_error}"
+            else:
+                record.status = WorkflowStatus.completed
 
     except Exception as exc:
         logger.exception("Workflow %s thất bại", workflow_id)
         record.status = WorkflowStatus.failed
         record.error = str(exc)
     finally:
-        # C1: CHỐT trạng thái cuối dưới lock hàng đợi. Yêu cầu hủy đã được chấp nhận trước
-        # thời điểm này (kể cả khi node cuối / regen đang chạy) ⇒ cancelled; yêu cầu đến
-        # sau ⇒ 409 và trạng thái completed/failed giữ nguyên.
+        unregister_run(workflow_id)
+        record.current_step = None
         if queue.decide(workflow_id):
             _mark_cancelled(record)
         else:
             if record.status not in _TERMINAL_STATUSES:
-                # Chỉ xảy ra khi BaseException lọt qua `except Exception` ở trên (đang được ném
-                # tiếp): không ghi 'running' kèm completed_at — run sẽ không bao giờ tiếp tục.
                 _exc = sys.exc_info()[1]
                 record.status = WorkflowStatus.failed
                 record.error = ABORTED_ERROR + (f" ({type(_exc).__name__})" if _exc is not None else "")
             record.completed_at = datetime.now(timezone.utc).isoformat()
-        # Thứ tự: chốt → ghi DB → ghi log → worker trả slot. _persist_final không raise →
-        # không che exception gốc (nếu có).
         _persist_final(record)
+        agent_metrics.inc_workflow_finished(record.status.value)
         _duration = time.monotonic() - _start
-        logger.info("Workflow %s hoàn thành với status=%s",
-                    workflow_id, record.status)
+        logger.info("Workflow %s hoàn thành với status=%s", workflow_id, record.status)
         _log_workflow_run(
             workflow_id=workflow_id,
             project=req.project,
@@ -1117,7 +1355,7 @@ def _run_workflow_task(workflow_id: str, req: WorkflowRunRequest, queue: _Workfl
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    """Trả về trạng thái service và cấu hình runtime. Dùng bởi Docker healthcheck."""
+    """Liveness rẻ (không I/O) — Docker healthcheck. Không cần token."""
     return {
         "status": "ok",
         "ollama_base_url": OLLAMA_BASE_URL,
@@ -1125,6 +1363,51 @@ def health() -> dict[str, Any]:
         "agents": len(AGENTS),
         "workflow_steps": WORKFLOW_STEPS,
     }
+
+
+# Timeout (giây) của từng kiểm tra trong /health/ready.
+_READY_TIMEOUT_SECONDS = 3.0
+
+
+@app.get("/health/ready")
+def health_ready() -> Response:
+    """Readiness: Ollama /api/tags trả lời + SQLite đọc được (timeout ngắn). 503 nếu chưa sẵn sàng."""
+    import requests  # local import — giống _validate_models_on_startup
+
+    checks: dict[str, Any] = {}
+    try:
+        resp = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=_READY_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        checks["ollama"] = {"ok": True}
+    except Exception as exc:
+        checks["ollama"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    try:
+        _get_store().ping()
+        checks["sqlite"] = {"ok": True}
+    except Exception as exc:
+        checks["sqlite"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    ready = all(c["ok"] for c in checks.values())
+    body = {"status": "ready" if ready else "not_ready", "checks": checks}
+    return Response(
+        content=json.dumps(body, ensure_ascii=False), status_code=200 if ready else 503,
+        media_type="application/json",
+    )
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    """Prometheus text format (M14): workflow theo status, thời lượng bước, LLM, hàng đợi."""
+    waiting, active = (0, 0)
+    queue = _run_queue
+    if queue is not None and not queue.closed:
+        waiting, active = queue.depth()
+    try:
+        by_status = _get_store().count_by_status()
+    except Exception as exc:
+        logger.warning("/metrics: không đọc được store: %s", exc)
+        by_status = {}
+    agent_metrics.set_scrape_gauges(waiting, active, by_status)
+    return Response(content=agent_metrics.render(), media_type=agent_metrics.CONTENT_TYPE_LATEST)
 
 
 @app.get("/agents")
@@ -1141,61 +1424,94 @@ def list_agents() -> dict[str, Any]:
     }
 
 
-@app.post("/agent/{role}", response_model=AgentStepResponse)
-def run_agent_step(role: str, req: AgentStepRequest) -> AgentStepResponse:
-    """
-    Chạy đồng bộ một bước agent đơn lẻ.
+# Chu kỳ (giây) endpoint /agent kiểm tra kết quả và client còn kết nối không.
+_AGENT_POLL_SECONDS = 0.05
 
-    Hữu ích để test từng agent riêng lẻ hoặc ghép nối bước thủ công
-    khi không cần chạy toàn bộ workflow tuần tự.
-    Truyền *prev_outputs* để chèn context từ các bước trước.
+
+@app.post("/agent/{role}", response_model=AgentStepResponse)
+async def run_agent_step(role: str, req: AgentStepRequest, request: Request) -> AgentStepResponse:
+    """
+    Chạy một bước agent đơn lẻ (H6: qua CÙNG hàng đợi / slot Ollama với workflow).
+
+    - Hàng đợi đầy → 429. Hết ngân sách WORKFLOW_MAX_SECONDS → 504. Circuit breaker mở → 503.
+      Lỗi bước → 500 (detail = lỗi).
+    - Client ngắt kết nối khi job đang chờ → bỏ khỏi hàng đợi; khi đang chạy → đặt cờ hủy
+      (vòng sinh file / retry dừng ở điểm kiểm tra kế tiếp) — không để việc mồ côi chạy mãi.
     """
     if role not in AGENTS:
         raise HTTPException(
             status_code=404,
             detail=f"Role '{role}' không tồn tại. Hợp lệ: {list(AGENTS.keys())}",
         )
-
     agent = AGENTS[role]
     logger.info("Bước đơn lẻ: role=%s project=%s", role, req.project)
-
+    job_id = f"agent-{role}-{uuid.uuid4().hex[:12]}"
+    ctx = RunContext.with_budget(job_id, float(_WORKFLOW_MAX_SECONDS))
+    kwargs: dict[str, Any] = {
+        "role": role,
+        "user_input": _sanitize_input(req.user_input),
+        "project": req.project,
+        "extra_context": req.extra_context,
+        "prev_outputs": req.prev_outputs,
+        "tech_stack": req.tech_stack,
+        "rag_enabled": req.rag_enabled,
+        "rag_top_k": req.rag_top_k,
+        "ollama_base_url": OLLAMA_BASE_URL,
+        "rag_api_url": RAG_API_URL,
+        "return_result": True,
+    }
+    job = _SingleStepJob(lambda: run_single_step(**kwargs), ctx)
+    queue = _get_run_queue()
     try:
-        output = run_single_step(
-            role=role,
-            user_input=_sanitize_input(req.user_input),
-            project=req.project,
-            extra_context=req.extra_context,
-            prev_outputs=req.prev_outputs,
-            tech_stack=req.tech_stack,
-            rag_enabled=req.rag_enabled,
-            rag_top_k=req.rag_top_k,
-            ollama_base_url=OLLAMA_BASE_URL,
-            rag_api_url=RAG_API_URL,
-        )
-    except Exception as exc:
-        logger.exception("Bước agent thất bại: role=%s", role)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        queue.submit(job_id, job)
+    except QueueFullError as full:
+        raise HTTPException(status_code=429, detail=str(full), headers={"Retry-After": "30"}) from full
 
+    polls = 0
+    while not job.future.done():
+        await asyncio.sleep(_AGENT_POLL_SECONDS)
+        polls += 1
+        if polls % 10 == 0 and await request.is_disconnected():
+            ctx.cancel_event.set()
+            queue.remove_waiting(job_id)
+            logger.info("Bước đơn lẻ %s: client ngắt kết nối — hủy job.", job_id)
+            raise HTTPException(status_code=499, detail="Client đã ngắt kết nối")
+    if job.future.cancelled():
+        raise HTTPException(status_code=503, detail="Job bị hủy (hàng đợi đóng)")
+    exc = job.future.exception()
+    if isinstance(exc, WorkflowDeadlineExceeded):
+        raise HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, CircuitOpenError):
+        raise HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, WorkflowInterrupted):
+        raise HTTPException(status_code=499, detail=str(exc))
+    if exc is not None:
+        logger.error("Bước agent thất bại: role=%s: %s", role, exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+    result = regen.coerce_result(role, job.future.result())
+    if not result.ok and result.extra.get("exception"):
+        raise HTTPException(status_code=500, detail=result.error or "step failed")
     return AgentStepResponse(
         role=role,
         name=agent.name,
         model=agent.model,
-        output=output,
+        output=result.output,
+        ok=result.ok,
+        error=result.error,
+        metrics=result.metrics,
     )
 
 
 @app.post("/workflow/run")
 def start_workflow(req: WorkflowRunRequest) -> dict[str, Any]:
     """
-    Gửi workflow SDLC 15 agent để chạy bất đồng bộ.
+    Gửi workflow SDLC 15 agent để chạy bất đồng bộ (429 khi hàng đợi đầy — M12).
 
     Trả về ngay với workflow_id và queue_position (vị trí hàng đợi, null nếu chạy ngay).
-    Poll GET /workflow/{id} để kiểm tra trạng thái; POST /workflow/{id}/cancel để hủy.
-    Workflow chạy tuần tự: BA → PM → SA → TA → Designer → Team Lead → FE → Mobile → DBA → BE → DA → Tech Lead → Tester → DevSecOps → Clarifier.
-    Mỗi bước nhận output đã cắt ngắn của các bước phụ thuộc làm context.
+    Poll GET /workflow/{id}/status (nhẹ, ETag) hoặc GET /workflow/{id}; hủy bằng
+    POST /workflow/{id}/cancel.
     """
     workflow_id = str(uuid.uuid4())
-    # Sanitize trước khi lưu vào record — đảm bảo API response và JSONL log nhất quán.
     sanitized_input = _sanitize_input(req.user_input)
     record = WorkflowRecord(
         workflow_id=workflow_id,
@@ -1204,28 +1520,32 @@ def start_workflow(req: WorkflowRunRequest) -> dict[str, Any]:
         user_input=sanitized_input,
         tech_stack=req.tech_stack,
         created_at=datetime.now(timezone.utc).isoformat(),
+        rag_enabled=req.rag_enabled,
+        rag_top_k=req.rag_top_k,
     )
     queue = _get_run_queue()
-    # Ghi record pending + xếp hàng NGUYÊN TỬ (cùng lock hàng đợi): worker không bao giờ lấy
-    # run chưa có record, endpoint hủy không bao giờ thấy record pending mà hàng đợi chưa biết.
+    # Ghi record pending + xếp hàng NGUYÊN TỬ (cùng lock hàng đợi). Hàng đợi đầy → kiểm tra
+    # TRƯỚC khi ghi record (không để lại record pending mồ côi).
     with queue.lock:
+        if queue.max_waiting and queue._queued_locked() >= queue.max_waiting:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Hàng đợi workflow đầy ({queue.max_waiting} run đang chờ) — thử lại sau.",
+                headers={"Retry-After": "60"},
+            )
         _store_workflow(record)
-        queue_position = queue.submit(workflow_id, req)
+        queue_position = queue.submit(workflow_id, req)  # cùng lock → không thể đầy giữa chừng
     logger.info("Workflow %s đã được xếp hàng (queue_position=%s)", workflow_id, queue_position)
     return {
         "workflow_id": workflow_id,
         "status": "pending",
         "queue_position": queue_position,
-        "message": f"Workflow đã được xếp hàng. Poll GET /workflow/{workflow_id} để kiểm tra trạng thái.",
+        "message": f"Workflow đã được xếp hàng. Poll GET /workflow/{workflow_id}/status để kiểm tra trạng thái.",
     }
 
 
 def _with_live_queue_state(record: WorkflowRecord) -> WorkflowRecord:
-    """Gắn queue_position / cancel_requested hiện tại từ hàng đợi (C1/C2) cho run chưa kết thúc.
-
-    Hai field này sống trong RAM của hàng đợi (worker đang chạy là nơi duy nhất ghi record
-    vào SQLite) nên được tính lúc đọc → luôn chính xác.
-    """
+    """Gắn queue_position / cancel_requested hiện tại từ hàng đợi cho run chưa kết thúc."""
     if record.status in _TERMINAL_STATUSES:
         return record
     queue_position, cancel_requested = _get_run_queue().live_state(record.workflow_id)
@@ -1234,12 +1554,11 @@ def _with_live_queue_state(record: WorkflowRecord) -> WorkflowRecord:
     return record
 
 
-@app.get("/workflow/{workflow_id}", response_model=WorkflowRecord)
-def get_workflow_status(workflow_id: str) -> WorkflowRecord:
-    """Trả về trạng thái hiện tại của một lần chạy workflow (pending / running / completed / failed / cancelled)."""
+def _get_record_or_404(workflow_id: str) -> WorkflowRecord:
+    _require_valid_id(workflow_id)
     record = _load_workflow(workflow_id)
     if record is None:
-        # W2: không có trong SQLite (run cũ / đã bị retention xóa) → dựng lại từ disk.
+        # W2: không có trong SQLite (run cũ / đã bị retention xóa) → dựng lại từ disk (UUID).
         record = _reconstruct_from_disk(workflow_id)
     if record is None:
         raise HTTPException(
@@ -1249,26 +1568,108 @@ def get_workflow_status(workflow_id: str) -> WorkflowRecord:
     return _with_live_queue_state(record)
 
 
+@app.get("/workflow/{workflow_id}", response_model=WorkflowRecord)
+def get_workflow_status(workflow_id: str) -> WorkflowRecord:
+    """Toàn bộ WorkflowRecord (kể cả step_outputs) của một run."""
+    return _get_record_or_404(workflow_id)
+
+
+def _step_status(record: WorkflowRecord, role: str) -> str:
+    if role in record.failed_steps:
+        return "failed"
+    if role in record.stale_steps:
+        return "stale"
+    if role in record.completed_steps:
+        return "completed"
+    if record.current_step == role and record.status == WorkflowStatus.running:
+        return "running"
+    if record.status in _TERMINAL_STATUSES:
+        return "skipped"
+    return "pending"
+
+
+def _status_payload(record: WorkflowRecord) -> dict[str, Any]:
+    """Payload của GET /workflow/{id}/status — record KHÔNG có step_outputs (L5)."""
+    total = len(WORKFLOW_STEPS)
+    done = sum(1 for r in WORKFLOW_STEPS if r in record.completed_steps)
+    steps = [
+        {
+            "role": role,
+            "name": AGENTS[role].name,
+            "status": _step_status(record, role),
+            "error": record.step_errors.get(role),
+            "metrics": record.step_metrics.get(role),
+            "output_chars": len(record.step_outputs.get(role, "")),
+            "static_check_count": len(record.static_checks.get(role, [])),
+        }
+        for role in WORKFLOW_STEPS
+    ]
+    return {
+        "workflow_id": record.workflow_id,
+        "status": record.status.value,
+        "project": record.project,
+        "tech_stack": record.tech_stack,
+        "created_at": record.created_at,
+        "completed_at": record.completed_at,
+        "error": record.error,
+        "queue_position": record.queue_position,
+        "cancel_requested": record.cancel_requested,
+        "current_step": record.current_step,
+        "completed_steps": record.completed_steps,
+        "failed_steps": record.failed_steps,
+        "stale_steps": record.stale_steps,
+        "progress": {"completed": done, "total": total, "percent": round(100 * done / total) if total else 0},
+        "steps": steps,
+        "artifacts": record.artifacts,
+        "revision": record.revision,
+        "resume_attempts": record.resume_attempts,
+    }
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    if if_none_match.strip() == "*":
+        return True
+    bare = etag.strip('"')
+    for candidate in if_none_match.split(","):
+        c = candidate.strip()
+        if c.startswith("W/"):
+            c = c[2:]
+        if c.strip('"') == bare:
+            return True
+    return False
+
+
+@app.get("/workflow/{workflow_id}/status")
+def get_workflow_light_status(workflow_id: str, request: Request) -> Response:
+    """L5 — trạng thái NHẸ cho UI poll: record không kèm step_outputs + ETag (304 khi không đổi)."""
+    payload = _status_payload(_get_record_or_404(workflow_id))
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    etag = '"' + hashlib.sha256(body.encode("utf-8")).hexdigest()[:32] + '"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
 @app.post("/workflow/{workflow_id}/cancel")
 def cancel_workflow(workflow_id: str) -> dict[str, str]:
     """
     C1 — hủy một workflow chưa kết thúc.
 
-    - pending (đang xếp hàng): hủy NGAY — bỏ khỏi hàng đợi, không bao giờ nhận slot/chạy.
-      Trả {"workflow_id", "status": "cancelled"}.
-    - running: đặt cancel_requested; node đang chạy (LLM call) chạy nốt rồi workflow dừng
-      với status cancelled. Trả {"workflow_id", "status": "running"}.
-    - 404: workflow_id không tồn tại. 409: workflow đã kết thúc (completed / failed /
-      cancelled) hoặc đang chốt trạng thái cuối.
+    - pending: hủy NGAY (bỏ khỏi hàng đợi) → {"status": "cancelled"}.
+    - running: đặt cancel_requested + cancel_event (M9: vòng sinh file / retry dừng ở điểm
+      kiểm tra kế tiếp) → {"status": "running"}.
+    - 404: không tồn tại. 409: đã kết thúc hoặc đang chốt trạng thái cuối.
     """
+    _require_valid_id(workflow_id)
     queue = _get_run_queue()
-    # Toàn bộ quyết định + ghi SQLite dưới lock hàng đợi → không đan xen với worker
-    # (nhận slot / chốt trạng thái cuối) hay submit.
     with queue.lock:
         state = queue.state(workflow_id)
         if state == "running":
             queue.request_cancel(workflow_id)
-            logger.info("Workflow %s: nhận yêu cầu hủy — dừng sau node hiện tại.", workflow_id)
+            logger.info("Workflow %s: nhận yêu cầu hủy — dừng ở điểm kiểm tra kế tiếp.", workflow_id)
             return {"workflow_id": workflow_id, "status": WorkflowStatus.running.value}
         if state == "finishing":
             raise HTTPException(
@@ -1279,10 +1680,8 @@ def cancel_workflow(workflow_id: str) -> dict[str, str]:
         record = _load_workflow(workflow_id)
         if record is None:
             if state == "waiting":
-                # Record hỏng/mất nhưng run vẫn trong hàng đợi: bỏ khỏi hàng là đủ.
                 queue.remove_waiting(workflow_id)
                 return {"workflow_id": workflow_id, "status": WorkflowStatus.cancelled.value}
-            # W2: run cũ chỉ còn trên disk luôn đã kết thúc.
             if _reconstruct_from_disk(workflow_id) is not None:
                 raise HTTPException(
                     status_code=409,
@@ -1295,11 +1694,10 @@ def cancel_workflow(workflow_id: str) -> dict[str, str]:
                 detail=f"Workflow '{workflow_id}' đã kết thúc (status={record.status.value}) — không thể hủy.",
             )
 
-        # Còn lại: run đang xếp hàng, hoặc record pending/running mà không worker nào giữ
-        # (ghi trạng thái cuối thất bại) — không có gì đang chạy nên hủy ngay được.
         _mark_cancelled(record)
         _store_workflow(record)  # lỗi DB → 500 và hàng đợi giữ nguyên (chưa bỏ run)
         queue.remove_waiting(workflow_id)
+    agent_metrics.inc_workflow_finished(WorkflowStatus.cancelled.value)
     logger.info("Workflow %s đã bị hủy khi chưa chạy (state=%s).", workflow_id, state)
     _log_workflow_run(
         workflow_id=workflow_id,
@@ -1336,9 +1734,11 @@ def list_workflows(
     }
 
 
+
 @app.get("/workflow/{workflow_id}/artifacts")
 def get_workflow_artifacts(workflow_id: str) -> dict[str, Any]:
     """Liệt kê artifacts đã lưu cho workflow (metadata only, không bao gồm nội dung file)."""
+    _require_valid_id(workflow_id)
     record = _load_workflow(workflow_id)
     # Merge artifacts của record (SQLite) với disk (record đã bị retention xóa vẫn đọc được).
     disk_arts = _list_artifacts(workflow_id)
@@ -1364,8 +1764,7 @@ def get_artifact_file(
     GET ?download=1  → tải về dưới dạng binary.
     GET              → trả về JSON {path, language, content}.
     """
-    from fastapi.responses import Response as _Resp
-
+    _require_valid_id(workflow_id)
     # Validate role to prevent path traversal — only known artifact roles are valid.
     if role not in _ARTIFACT_ROLES:
         raise HTTPException(status_code=404, detail="File không tìm thấy.")
@@ -1377,7 +1776,7 @@ def get_artifact_file(
     if download:
         # Strip path separators and quote chars to prevent header injection.
         safe_filename = Path(path).name.replace('"', "").replace("\n", "").replace("\r", "")
-        return _Resp(
+        return Response(
             content=content.encode("utf-8"),
             media_type="application/octet-stream",
             headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},

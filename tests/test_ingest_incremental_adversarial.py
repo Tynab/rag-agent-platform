@@ -116,8 +116,11 @@ def env(tmp_path, monkeypatch):
         path.write_text(text, encoding="utf-8")
 
     def embedded():
-        """Mọi text đã gửi đi embed (phẳng) rồi xóa log."""
-        texts = [t for req in state["requests"] for t in req]
+        """Mọi chunk đã gửi đi embed (phẳng) rồi xóa log.
+
+        M3: văn bản embed = breadcrumb "file › H1" + "\n\n" + chunk → bỏ breadcrumb để so
+        với nội dung chunk (breadcrumb không bao giờ chứa "\n\n")."""
+        texts = [t.split("\n\n", 1)[1] for req in state["requests"] for t in req]
         state["requests"].clear()
         return texts
 
@@ -202,51 +205,96 @@ def test_reset_after_embedding_dim_change_rebuilds_with_new_dim(env):
     assert set(before) <= set(index())
 
 
-def test_reset_first_batch_fails_later_batch_drops_and_rebuilds(env, monkeypatch):
+def test_reset_first_batch_fails_keeps_old_index_and_deletes_new_collection(env, monkeypatch):
+    # M5 blue/green: reset chỉ được áp dụng khi MỌI batch thành công. Trước đây batch
+    # thành công đầu tiên xóa collection cũ → a.md mất khỏi index; nay index cũ (dim 3,
+    # đủ 3 file) giữ nguyên và collection vật lý mới (dim 5, thiếu a.md) bị xóa.
     proj, store, state, write, embedded, index = env
     monkeypatch.setattr(ingest, "UPSERT_BATCH_SIZE", 1)
     monkeypatch.setattr(ingest, "INGEST_EMBED_WORKERS", 3)
     _seed(write)
     ingest.ingest(project=PROJECT)
+    before = index()
+    physical_before = {c.name for c in store.get_collections().collections}
 
     state["dim"] = 5
     state["fail"] = "alpha"  # batch của a.md lỗi, b/c thành công
     result = ingest.ingest(project=PROJECT, reset=True)
 
-    # Batch thành công đầu tiên xóa collection cũ (dim 3) và tạo lại theo dim 5 —
-    # đúng một lần dù 3 batch chạy đồng thời; a.md mất như reset dở dang trước đây.
-    assert ingest.collection_vector_size(store, COLL) == 5
-    assert sorted(index().values()) == ["b.md", "c.md"]
-    assert result["failed_batches"] == 1 and result["upserted"] == 2
-    assert result["points_count"] == 2
+    assert result["failed_batches"] == 1 and result["reset_applied"] is False
+    assert result["upserted"] == 0 and result["points_count"] == 3
+    assert ingest.collection_vector_size(store, COLL) == 3
+    assert index() == before
+    # Collection mới (dù đã tạo + upsert b/c) bị xóa — không để lại collection mồ côi.
+    assert {c.name for c in store.get_collections().collections} == physical_before
 
 
-def test_reset_failed_drop_is_retried_by_next_batch(env, monkeypatch):
+def test_reset_swaps_alias_atomically_and_drops_old_physical(env):
     proj, store, state, write, embedded, index = env
-    monkeypatch.setattr(ingest, "UPSERT_BATCH_SIZE", 1)
-    monkeypatch.setattr(ingest, "INGEST_EMBED_WORKERS", 1)  # thứ tự batch tất định
     _seed(write)
     ingest.ingest(project=PROJECT)
+    old_physical = ingest.alias_target(store, COLL)
+    assert old_physical is not None and old_physical.startswith(COLL + "__v")
 
-    real_delete = store.delete_collection
-    calls = {"n": 0}
-
-    def _flaky_delete(name, *a, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("qdrant busy")
-        return real_delete(name, *a, **kw)
-
-    monkeypatch.setattr(store, "delete_collection", _flaky_delete)
     state["dim"] = 5
     result = ingest.ingest(project=PROJECT, reset=True)
 
-    # Batch a.md: xóa lỗi → batch lỗi; batch b.md thử xóa lại rồi tạo collection dim 5
-    # (không upsert dim 5 lẫn vào collection dim 3 cũ).
-    assert calls["n"] == 2
-    assert result["failed_batches"] == 1 and "qdrant busy" in result["batch_error"]
+    new_physical = ingest.alias_target(store, COLL)
+    assert result["reset_applied"] is True and new_physical not in (None, old_physical)
+    assert [c.name for c in store.get_collections().collections] == [new_physical]
     assert ingest.collection_vector_size(store, COLL) == 5
-    assert sorted(index().values()) == ["b.md", "c.md"]
+    assert sorted(index().values()) == ["a.md", "b.md", "c.md"]
+
+
+def test_reset_migrates_pre_blue_green_real_collection_to_alias(env):
+    # Collection THẬT tên COLL (tạo trước blue/green, định dạng cũ một vector không tên).
+    proj, store, state, write, embedded, index = env
+    models = pytest.importorskip("qdrant_client.http.models")
+    store.create_collection(COLL, vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE))
+    _seed(write)
+    legacy = ingest.ingest(project=PROJECT)
+    assert legacy["index_format"] == "legacy" and ingest.alias_target(store, COLL) is None
+    assert not ingest.collection_is_hybrid(store, COLL)
+
+    result = ingest.ingest(project=PROJECT, reset=True)
+
+    assert result["reset_applied"] is True and result["index_format"] == "hybrid"
+    physical = ingest.alias_target(store, COLL)
+    assert physical is not None and physical != COLL
+    assert ingest.collection_is_hybrid(store, COLL)
+    assert sorted(index().values()) == ["a.md", "b.md", "c.md"]
+
+
+def test_reset_alias_swap_failure_keeps_old_index(env, monkeypatch):
+    proj, store, state, write, embedded, index = env
+    _seed(write)
+    ingest.ingest(project=PROJECT)
+    before = index()
+    physical_before = {c.name for c in store.get_collections().collections}
+
+    def _boom(**kw):
+        raise RuntimeError("alias api down")
+
+    monkeypatch.setattr(store, "update_collection_aliases", _boom)
+    with pytest.raises(RuntimeError, match="alias api down"):
+        ingest.ingest(project=PROJECT, reset=True)
+
+    assert index() == before
+    assert {c.name for c in store.get_collections().collections} == physical_before
+
+
+def test_reset_cleans_orphan_physical_collections(env):
+    proj, store, state, write, embedded, index = env
+    models = pytest.importorskip("qdrant_client.http.models")
+    _seed(write)
+    ingest.ingest(project=PROJECT)
+    orphan = f"{COLL}__v1"  # reset trước đó bị kill giữa chừng
+    store.create_collection(orphan, vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE))
+
+    ingest.ingest(project=PROJECT, reset=True)
+
+    names = {c.name for c in store.get_collections().collections}
+    assert orphan not in names and names == {ingest.alias_target(store, COLL)}
 
 
 def test_reset_with_no_chunks_still_drops_collection(env):
@@ -459,16 +507,19 @@ def test_failed_reset_keeps_graph_and_next_ingest_rewrites_nothing(env, graph):
     assert result["graph_chunks_saved"] == 0 and result["stale_removed"] == 0
 
 
-def test_partial_reset_rebuilds_graph_from_embedded_chunks_only(env, graph, monkeypatch):
+def test_partial_reset_failure_keeps_graph_untouched(env, graph, monkeypatch):
+    # M5: reset có batch lỗi bị hủy toàn bộ → Qdrant giữ index cũ nên graph cũng giữ nguyên.
     proj, store, state, write, embedded, index = env
     _seed(write)
     ingest.ingest(project=PROJECT)
+    before_graph = dict(graph.chunks)
     monkeypatch.setattr(ingest, "UPSERT_BATCH_SIZE", 1)
     state["fail"] = "alpha"  # batch của a.md lỗi, b.md/c.md thành công
 
     result = ingest.ingest(project=PROJECT, reset=True)
 
-    assert result["failed_batches"] == 1
-    assert graph.deleted_projects == [PROJECT]  # Qdrant đã dựng lại → graph dựng lại theo
-    assert sorted(index().values()) == ["b.md", "c.md"]
-    assert set(graph.chunks) == set(index())  # graph khớp đúng các chunk đã có vector
+    assert result["failed_batches"] == 1 and result["reset_applied"] is False
+    assert graph.deleted_projects == []
+    assert graph.chunks == before_graph
+    assert sorted(index().values()) == ["a.md", "b.md", "c.md"]
+    assert set(graph.chunks) == set(index())

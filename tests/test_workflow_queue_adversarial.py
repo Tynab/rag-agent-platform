@@ -54,6 +54,8 @@ def _load_agent_app():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sys.modules[name] = module
+        # TrustedHost (AUTH): TestClient gửi Host "testserver".
+        module.ALLOWED_HOSTS = [*module.ALLOWED_HOSTS, "testserver"]
     return sys.modules[name]
 
 
@@ -143,6 +145,8 @@ def aenv(tmp_path, monkeypatch):
     """Cô lập app + hàng đợi mới cho mỗi test; teardown mở mọi cổng rồi chờ worker thoát."""
     monkeypatch.setenv("WORKFLOW_DB_PATH", str(tmp_path / "db" / "workflows.sqlite3"))
     monkeypatch.setattr(app_mod, "_store", None)
+    monkeypatch.setattr(app_mod, "_RESUME_ON_RESTART", False)
+    monkeypatch.setattr(app_mod, "_WORKFLOW_MAX_QUEUE", 0)  # M12: không giới hạn trong test cũ
     monkeypatch.setattr(app_mod, "_run_queue", None)
     monkeypatch.setattr(app_mod, "_WORKFLOW_CONCURRENCY", 1)
     monkeypatch.setattr(app_mod, "MEMORY_DIR", str(tmp_path / "memory"))

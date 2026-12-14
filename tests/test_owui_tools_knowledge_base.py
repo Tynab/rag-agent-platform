@@ -47,7 +47,7 @@ def post(monkeypatch):
     state = {"resp": _Resp(200, {"answer": "OK", "sources": []}), "exc": None}
 
     def fake_post(url, json=None, timeout=None, **kw):
-        calls.append({"url": url, "json": json, "timeout": timeout})
+        calls.append({"url": url, "json": json, "timeout": timeout, "headers": kw.get("headers")})
         if state["exc"] is not None:
             raise state["exc"]
         return state["resp"]
@@ -100,3 +100,27 @@ def test_http_error_reports_status_and_body(post):
 
 def test_http_error_parts_handles_missing_response():
     assert tool_mod._http_error_parts(requests.exceptions.HTTPError("x")) == (None, "x")
+
+
+# ── Bearer token (shared contract với rag-api) ───────────────────────────────────
+
+def test_token_valve_defaults_to_empty_and_sends_no_auth_header(post):
+    calls, _ = post
+    assert tool_mod.Tools.Valves.model_fields["rag_api_token"].default == ""
+    tool_mod.Tools().ask_internal_docs("q")
+    assert "Authorization" not in (calls[0]["headers"] or {})
+
+
+def test_token_valve_sends_bearer_header(post):
+    calls, _ = post
+    t = tool_mod.Tools()
+    t.valves.rag_api_token = "  s3cret  "
+    t.ask_internal_docs("q")
+    assert calls[0]["headers"]["Authorization"] == "Bearer s3cret"
+
+
+def test_401_points_to_token_valve(post):
+    _, state = post
+    state["resp"] = _Resp(401, {"detail": "x"}, text='{"detail":"Thiếu hoặc sai Bearer token"}')
+    out = tool_mod.Tools().ask_internal_docs("q")
+    assert "401" in out and "rag_api_token" in out
